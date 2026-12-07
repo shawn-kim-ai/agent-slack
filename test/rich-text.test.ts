@@ -19,6 +19,33 @@ describe("parseInlineElements", () => {
     ]);
   });
 
+  test.each(["https://example.com/pull/123", "http://example.com/?q=a*b"])(
+    "preserves the entire bold URL %s as a link",
+    (url) => {
+      expect(parseInlineElements(`See (*${url}*) now`)).toEqual([
+        { type: "text", text: "See (" },
+        { type: "link", url, style: { bold: true } },
+        { type: "text", text: ") now" },
+      ]);
+    },
+  );
+
+  test("keeps adjacent bold text separate from a bold URL", () => {
+    expect(parseInlineElements("*https://example.com*,*next*")).toEqual([
+      { type: "link", url: "https://example.com", style: { bold: true } },
+      { type: "text", text: "," },
+      { type: "text", text: "next", style: { bold: true } },
+    ]);
+  });
+
+  test("leaves asterisks inside bare URLs and code spans literal", () => {
+    const url = "https://example.com/?q=*value*";
+    expect(parseInlineElements(url)).toEqual([{ type: "text", text: url }]);
+    expect(parseInlineElements(`\`*${url}*\``)).toEqual([
+      { type: "text", text: `*${url}*`, style: { code: true } },
+    ]);
+  });
+
   test("_italic_ is parsed with italic style", () => {
     expect(parseInlineElements("This is _important_")).toEqual([
       { type: "text", text: "This is " },
@@ -252,6 +279,26 @@ describe("textToRichTextBlocks", () => {
 
   test("inline-only formatting returns null by default", () => {
     expect(textToRichTextBlocks("Visit <https://example.com|Example>")).toBeNull();
+  });
+
+  test("a bold URL triggers a rich text block for messages without a list", () => {
+    const url = "https://example.com/pull/123";
+    expect(textToRichTextBlocks(`*${url}*`)).toEqual([
+      {
+        type: "rich_text",
+        elements: [
+          {
+            type: "rich_text_section",
+            elements: [
+              { type: "link", url, style: { bold: true } },
+              { type: "text", text: "\n" },
+            ],
+          },
+        ],
+      },
+    ]);
+    expect(textToRichTextBlocks(`*Review this:* ${url}`)).toBeNull();
+    expect(textToRichTextBlocks(`\`*${url}*\``)).toBeNull();
   });
 
   test("non-url angle bracket text does not trigger rich text blocks", () => {

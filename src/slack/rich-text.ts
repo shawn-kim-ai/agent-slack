@@ -42,6 +42,8 @@ const BULLET_RE = /^(\s*)[•◦▪▫▸‣●○◆◇\-*]\s+(.*)$/;
 const ORDERED_RE = /^(\s*)\d+[.)]\s+(.*)$/;
 const CODE_BLOCK_START = /^```/;
 const BLOCKQUOTE_RE = /^> (.*)$/;
+const BOLD_URL_SOURCE = `[Hh][Tt][Tt][Pp][Ss]?:\\/\\/[^\\s<>|\x60]+?`;
+const BOLD_URL_RE = new RegExp(`^${BOLD_URL_SOURCE}$`);
 
 /**
  * Parse mrkdwn inline formatting into Slack rich_text inline elements.
@@ -58,7 +60,7 @@ const INLINE_PATTERN = new RegExp(
     // inside the URL cannot end the span early and expose its tail.
     "(\\[[^\\]\\n]+\\]\\((?:https?:\\/\\/|mailto:)(?:\\([^()\\s]*\\)|[^)\\s])*\\)|(?:https?:\\/\\/|mailto:)[^\\s<>]+)",
     "(?:^|(?<=[^A-Za-z0-9_])):([a-zA-Z0-9_+-]+):(?![A-Za-z0-9_+-])",
-    "(?:^|(?<=[^A-Za-z0-9]))\\*([^*\\s](?:[^*]*[^*\\s])?)\\*(?![A-Za-z0-9])",
+    `(?:^|(?<=[^A-Za-z0-9]))\\*(${BOLD_URL_SOURCE}|[^*\\s](?:[^*]*[^*\\s])?)\\*(?![A-Za-z0-9])`,
     "(?:^|(?<=[^A-Za-z0-9_]))_([^_\\s](?:[^_]*[^_\\s])?)_(?![A-Za-z0-9_])",
     "(?:^|(?<=[^A-Za-z0-9]))~([^~\\s](?:[^~]*[^~\\s])?)~(?![A-Za-z0-9])",
     "<@([UWB][A-Z0-9]+)(?:\\|[^>]*)?>",
@@ -118,6 +120,8 @@ export function parseInlineElements(text: string): InlineElement[] {
       elements.push({ type: "link", url: mdLinkUrl, text: mdLinkText });
     } else if (emojiName != null) {
       elements.push({ type: "emoji", name: emojiName });
+    } else if (bold != null && BOLD_URL_RE.test(bold) && URL.canParse(bold)) {
+      elements.push({ type: "link", url: bold, style: { bold: true } });
     } else if (bold != null) {
       elements.push({ type: "text", text: bold, style: { bold: true } });
     } else if (italic != null) {
@@ -168,8 +172,7 @@ function isSlackManualLinkUrl(value: string): boolean {
 
 /**
  * Convert mrkdwn text to Slack rich_text blocks when bullet or numbered
- * lists are detected. Returns `null` when the text contains no lists,
- * so the caller can fall back to plain `text`.
+ * lists or bold URLs are detected. Other formatting is opt-in.
  */
 export function textToRichTextBlocks(
   text: string,
@@ -282,7 +285,14 @@ export function textToRichTextBlocks(
   }
 
   if (!hasLists && !(options.includeInlineFormatting && hasFormatting)) {
-    return null;
+    const hasBoldLink = elements.some(
+      (element) =>
+        element.type !== "rich_text_list" &&
+        element.elements.some((inline) => inline.type === "link" && inline.style?.bold),
+    );
+    if (!hasBoldLink) {
+      return null;
+    }
   }
 
   return [{ type: "rich_text", elements }];
