@@ -2,21 +2,49 @@ import { describe, expect, test } from "bun:test";
 import { renderSlackMessageContent } from "../src/slack/render.ts";
 
 describe("renderSlackMessageContent", () => {
-  test("preserves header literals alongside mrkdwn and deduplicates equivalent fallback text", () => {
-    const text = "R&D &lt;sha&gt; <@U123>";
-    const header = { type: "header", text: { type: "plain_text", text } };
+  test("matches Slack display for headers, plain sections and mrkdwn", () => {
+    const blocks = [
+      {
+        type: "header",
+        text: { type: "plain_text", text: "헤더 · &lt;sha&gt; &amp; &lt;sha&gt;" },
+      },
+      {
+        type: "section",
+        text: { type: "plain_text", text: "일반 · &lt;sha&gt; &amp; &lt;sha&gt;" },
+      },
+      { type: "section", text: { type: "mrkdwn", text: "mrkdwn · &lt;sha&gt; &amp;" } },
+    ];
+    expect(renderSlackMessageContent({ blocks })).toBe(
+      "헤더 · <sha> & <sha>\n\n일반 · <sha> & <sha>\n\nmrkdwn · <sha> &",
+    );
+  });
+
+  test("decodes one layer without turning plain text into links or mentions", () => {
+    const text = "&amp;lt;sha&amp;gt; &amp;amp; <@U123> <https://example.com|label> &lt;!here&gt;";
+    const blocks = [{ type: "section", text: { type: "plain_text", text } }];
+    expect(renderSlackMessageContent({ blocks })).toBe(
+      "&lt;sha&gt; &amp; <@U123> <https://example.com|label> <!here>",
+    );
+  });
+
+  test("decodes header entities without interpreting mentions and deduplicates equivalent fallback text", () => {
+    const text = "R&D <sha> <@U123>";
+    const header = {
+      type: "header",
+      text: { type: "plain_text", text: "R&amp;D &lt;sha&gt; <@U123>" },
+    };
     expect(renderSlackMessageContent({ blocks: [header] })).toBe(text);
     expect(
       renderSlackMessageContent({
         blocks: [header],
-        text: "R&amp;D &amp;lt;sha&amp;gt; &lt;@U123&gt;",
+        text: "R&amp;D &lt;sha&gt; &lt;@U123&gt;",
       }),
     ).toBe(text);
     const section = { type: "section", text: { type: "mrkdwn", text: "&lt;sha&gt; <@U123>" } };
     expect(renderSlackMessageContent({ blocks: [header, section] })).toBe(`${text}\n\n<sha> @U123`);
   });
 
-  test("preserves literal entities in bold URLs, buttons and image descriptions", () => {
+  test("decodes button labels while preserving URLs and image descriptions", () => {
     const url = "https://example.com/?a=1&amp;b=2";
     const button = { type: "button", text: { type: "plain_text", text: "A &amp; B" }, url };
     const blocks = [
@@ -31,7 +59,7 @@ describe("renderSlackMessageContent", () => {
       { type: "image", alt_text: "&lt;alt&gt;", image_url: url },
     ];
     expect(renderSlackMessageContent({ blocks })).toBe(
-      [`*${url}*`, `A &amp; B: ${url}`, `A &amp; B: ${url}`, `&lt;alt&gt;: ${url}`].join("\n\n"),
+      [`*${url}*`, `A & B: ${url}`, `A & B: ${url}`, `&lt;alt&gt;: ${url}`].join("\n\n"),
     );
   });
 
@@ -56,7 +84,7 @@ describe("renderSlackMessageContent", () => {
     expect(renderSlackMessageContent(msg)).toBe("use `a &lt; b`");
   });
 
-  test("preserves literal entities and angle brackets across rich_text and plain_text blocks", () => {
+  test("preserves rich_text literals and decodes plain_text once", () => {
     const msg = {
       blocks: [
         {
@@ -96,10 +124,10 @@ describe("renderSlackMessageContent", () => {
       [
         "literal &lt; &gt; &amp; and raw <sha> [a &lt; b > c](https://example.com)",
         "```x &lt; y &amp; z &gt; 0```",
-        "plain &lt;tag&gt; &amp; more",
-        "field &lt;1&gt;",
+        "plain <tag> & more",
+        "field <1>",
         "mrkdwn <decoded>",
-        "ctx &amp; plain",
+        "ctx & plain",
         "ctx & mrkdwn",
       ].join("\n\n"),
     );
