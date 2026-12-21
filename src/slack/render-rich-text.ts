@@ -15,8 +15,12 @@ function isSafeEncodedId(value: string): boolean {
   return ENCODED_ID_PATTERN.test(value);
 }
 
+export function escapeMrkdwnAngles(text: string): string {
+  return text.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
 export function escapeMrkdwnEntities(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return escapeMrkdwnAngles(text.replace(/&/g, "&amp;"));
 }
 
 export function extractMrkdwnFromRichTextBlock(

@@ -1,5 +1,9 @@
 import { slackMrkdwnToMarkdown } from "./mrkdwn.ts";
-import { escapeMrkdwnEntities, extractMrkdwnFromRichTextBlock } from "./render-rich-text.ts";
+import {
+  escapeMrkdwnAngles,
+  escapeMrkdwnEntities,
+  extractMrkdwnFromRichTextBlock,
+} from "./render-rich-text.ts";
 
 type UnknownRecord = Record<string, unknown>;
 type RenderState = { depth: number; seen: WeakSet<object> };
@@ -47,13 +51,14 @@ function extractMrkdwnFromBlocks(blocks: unknown): string {
       out.push(getString(element.text));
     }
     if (element.type === "plain_text") {
-      out.push(escapeMrkdwnEntities(getString(element.text)));
+      out.push(escapeMrkdwnAngles(getString(element.text)));
     }
   }
 
   function appendLink(label: string, url: string) {
     if (url) {
-      out.push(escapeMrkdwnEntities(label ? `${label}: ${url}` : url));
+      const escapedUrl = escapeMrkdwnEntities(url);
+      out.push(label ? `${label}: ${escapedUrl}` : escapedUrl);
     }
   }
 
@@ -65,7 +70,7 @@ function extractMrkdwnFromBlocks(blocks: unknown): string {
     if (type === "header") {
       const text = isRecord(b.text) ? getString(b.text.text) : "";
       if (text.trim()) {
-        out.push(escapeMrkdwnEntities(text));
+        out.push(escapeMrkdwnAngles(text));
       }
       continue;
     }
@@ -81,7 +86,7 @@ function extractMrkdwnFromBlocks(blocks: unknown): string {
       if (getString(accessory?.type) === "button") {
         const label = getString((accessory?.text as UnknownRecord | undefined)?.text);
         const url = getString(accessory?.url);
-        appendLink(label, url);
+        appendLink(escapeMrkdwnAngles(label), url);
       }
       continue;
     }
@@ -93,7 +98,7 @@ function extractMrkdwnFromBlocks(blocks: unknown): string {
         if (getString(el.type) === "button") {
           const label = getString((el.text as UnknownRecord | undefined)?.text);
           const url = getString(el.url);
-          appendLink(label, url);
+          appendLink(escapeMrkdwnAngles(label), url);
         }
       }
       continue;
@@ -107,7 +112,7 @@ function extractMrkdwnFromBlocks(blocks: unknown): string {
     if (type === "image") {
       const alt = getString(b.alt_text);
       const url = getString(b.image_url);
-      appendLink(alt, url);
+      appendLink(escapeMrkdwnEntities(alt), url);
       continue;
     }
     if (type === "rich_text") {
