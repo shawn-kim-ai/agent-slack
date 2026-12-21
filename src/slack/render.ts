@@ -1,5 +1,5 @@
 import { slackMrkdwnToMarkdown } from "./mrkdwn.ts";
-import { extractMrkdwnFromRichTextBlock } from "./render-rich-text.ts";
+import { escapeMrkdwnEntities, extractMrkdwnFromRichTextBlock } from "./render-rich-text.ts";
 
 type UnknownRecord = Record<string, unknown>;
 type RenderState = { depth: number; seen: WeakSet<object> };
@@ -18,7 +18,7 @@ export function renderSlackMessageContent(msg: unknown): string {
       (block) => !isRecord(block) || block.type !== "header",
     );
     if (!extractMrkdwnFromBlocks(nonHeaderBlocks).trim()) {
-      return slackMrkdwnToMarkdown(uniqueTexts([blockMrkdwn, text]).join("\n\n")).trim();
+      return uniqueTexts([blockMrkdwn, text].map(slackMrkdwnToMarkdown)).join("\n\n");
     }
   }
   const combined = [blockMrkdwn.trim(), attachmentMrkdwn.trim()].filter(Boolean).join("\n\n");
@@ -39,6 +39,24 @@ function extractMrkdwnFromBlocks(blocks: unknown): string {
   }
 
   const out: string[] = [];
+  function appendText(element: unknown) {
+    if (!isRecord(element)) {
+      return;
+    }
+    if (element.type === "mrkdwn") {
+      out.push(getString(element.text));
+    }
+    if (element.type === "plain_text") {
+      out.push(escapeMrkdwnEntities(getString(element.text)));
+    }
+  }
+
+  function appendLink(label: string, url: string) {
+    if (url) {
+      out.push(escapeMrkdwnEntities(label ? `${label}: ${url}` : url));
+    }
+  }
+
   for (const b of blocks) {
     if (!isRecord(b)) {
       continue;
@@ -47,25 +65,15 @@ function extractMrkdwnFromBlocks(blocks: unknown): string {
     if (type === "header") {
       const text = isRecord(b.text) ? getString(b.text.text) : "";
       if (text.trim()) {
-        out.push(text);
+        out.push(escapeMrkdwnEntities(text));
       }
       continue;
     }
     if (type === "section") {
-      const text = isRecord(b.text) ? b.text : null;
-      const textType = text ? getString(text.type) : "";
-      if (textType === "mrkdwn" || textType === "plain_text") {
-        out.push(getString(text?.text));
-      }
+      appendText(b.text);
       if (Array.isArray(b.fields)) {
-        for (const f of b.fields) {
-          if (!isRecord(f)) {
-            continue;
-          }
-          const fieldType = getString(f.type);
-          if (fieldType === "mrkdwn" || fieldType === "plain_text") {
-            out.push(getString(f.text));
-          }
+        for (const field of b.fields) {
+          appendText(field);
         }
       }
       // Buttons often carry the only URL (e.g. "View Progress")
@@ -73,9 +81,7 @@ function extractMrkdwnFromBlocks(blocks: unknown): string {
       if (getString(accessory?.type) === "button") {
         const label = getString((accessory?.text as UnknownRecord | undefined)?.text);
         const url = getString(accessory?.url);
-        if (url) {
-          out.push(label ? `${label}: ${url}` : url);
-        }
+        appendLink(label, url);
       }
       continue;
     }
@@ -87,38 +93,25 @@ function extractMrkdwnFromBlocks(blocks: unknown): string {
         if (getString(el.type) === "button") {
           const label = getString((el.text as UnknownRecord | undefined)?.text);
           const url = getString(el.url);
-          if (url) {
-            out.push(label ? `${label}: ${url}` : url);
-          }
+          appendLink(label, url);
         }
       }
       continue;
     }
     if (type === "context" && Array.isArray(b.elements)) {
       for (const el of b.elements) {
-        if (!isRecord(el)) {
-          continue;
-        }
-        const elType = getString(el.type);
-        if (elType === "mrkdwn") {
-          out.push(getString(el.text));
-        }
-        if (elType === "plain_text") {
-          out.push(getString(el.text));
-        }
+        appendText(el);
       }
       continue;
     }
     if (type === "image") {
       const alt = getString(b.alt_text);
       const url = getString(b.image_url);
-      if (url) {
-        out.push(alt ? `${alt}: ${url}` : url);
-      }
+      appendLink(alt, url);
       continue;
     }
     if (type === "rich_text") {
-      const rich = extractMrkdwnFromRichTextBlock(b);
+      const rich = extractMrkdwnFromRichTextBlock(b, { escapeEntities: true });
       if (rich.trim()) {
         out.push(rich);
       }

@@ -43,6 +43,10 @@ const ORDERED_RE = /^(\s*)\d+[.)]\s+(.*)$/;
 const CODE_BLOCK_START = /^```/;
 const BLOCKQUOTE_RE = /^> (.*)$/;
 const BOLD_URL_SOURCE = `[Hh][Tt][Tt][Pp][Ss]?:\\/\\/[^\\s<>|\x60]+?`;
+const BOLD_TEXT = /[^*\s](?:[^*]*[^*\s])?/.source;
+const ITALIC_TEXT = /[^_\s](?:[^_]*[^_\s])?/.source;
+const INNER_ITALIC = new RegExp(`^_(${ITALIC_TEXT})_$`);
+const INNER_BOLD = new RegExp(`^\\*(${BOLD_TEXT})\\*$`);
 const BOLD_URL_RE = new RegExp(`^${BOLD_URL_SOURCE}$`);
 
 /**
@@ -60,8 +64,8 @@ const INLINE_PATTERN = new RegExp(
     // inside the URL cannot end the span early and expose its tail.
     "(\\[[^\\]\\n]+\\]\\((?:https?:\\/\\/|mailto:)(?:\\([^()\\s]*\\)|[^)\\s])*\\)|(?:https?:\\/\\/|mailto:)[^\\s<>]+)",
     "(?:^|(?<=[^A-Za-z0-9_])):([a-zA-Z0-9_+-]+):(?![A-Za-z0-9_+-])",
-    `(?:^|(?<=[^A-Za-z0-9]))\\*(${BOLD_URL_SOURCE}|[^*\\s](?:[^*]*[^*\\s])?)\\*(?![A-Za-z0-9])`,
-    "(?:^|(?<=[^A-Za-z0-9_]))_([^_\\s](?:[^_]*[^_\\s])?)_(?![A-Za-z0-9_])",
+    `(?:^|(?<=[^A-Za-z0-9]))\\*(${BOLD_URL_SOURCE}(?!\\*/)|${BOLD_TEXT})\\*(?![A-Za-z0-9])`,
+    `(?:^|(?<=[^A-Za-z0-9_]))_(${ITALIC_TEXT})_(?![A-Za-z0-9_])`,
     "(?:^|(?<=[^A-Za-z0-9]))~([^~\\s](?:[^~]*[^~\\s])?)~(?![A-Za-z0-9])",
     "<@([UWB][A-Z0-9]+)(?:\\|[^>]*)?>",
     "<#([CG][A-Z0-9]+)(?:\\|[^>]*)?>",
@@ -123,9 +127,19 @@ export function parseInlineElements(text: string): InlineElement[] {
     } else if (bold != null && BOLD_URL_RE.test(bold) && URL.canParse(bold)) {
       elements.push({ type: "link", url: bold, style: { bold: true } });
     } else if (bold != null) {
-      elements.push({ type: "text", text: bold, style: { bold: true } });
+      const inner = INNER_ITALIC.exec(bold);
+      elements.push({
+        type: "text",
+        text: inner?.[1] ?? bold,
+        style: inner ? { bold: true, italic: true } : { bold: true },
+      });
     } else if (italic != null) {
-      elements.push({ type: "text", text: italic, style: { italic: true } });
+      const inner = INNER_BOLD.exec(italic);
+      elements.push({
+        type: "text",
+        text: inner?.[1] ?? italic,
+        style: inner ? { bold: true, italic: true } : { italic: true },
+      });
     } else if (strike != null) {
       elements.push({ type: "text", text: strike, style: { strike: true } });
     } else if (userToken != null) {

@@ -19,16 +19,28 @@ describe("parseInlineElements", () => {
     ]);
   });
 
-  test.each(["https://example.com/pull/123", "http://example.com/?q=a*b"])(
-    "preserves the entire bold URL %s as a link",
-    (url) => {
-      expect(parseInlineElements(`See (*${url}*) now`)).toEqual([
-        { type: "text", text: "See (" },
-        { type: "link", url, style: { bold: true } },
-        { type: "text", text: ") now" },
-      ]);
-    },
-  );
+  test.each([
+    "https://example.com/pull/123",
+    "http://example.com/?q=a*b",
+    "https://example.com/*/file",
+    "https://example.com/a*/b*/c",
+  ])("preserves the entire bold URL %s as a link", (url) => {
+    expect(parseInlineElements(`See (*${url}*) now`)).toEqual([
+      { type: "text", text: "See (" },
+      { type: "link", url, style: { bold: true } },
+      { type: "text", text: ") now" },
+    ]);
+  });
+
+  test.each(["*_important_*", "_*important*_"])("combines %s beside a bold URL", (span) => {
+    const blocks = textToRichTextBlocks(`*https://example.com* This is ${span}`);
+    expect(blocks?.[0]?.elements[0]?.elements).toEqual([
+      { type: "link", url: "https://example.com", style: { bold: true } },
+      { type: "text", text: " This is " },
+      { type: "text", text: "important", style: { bold: true, italic: true } },
+      { type: "text", text: "\n" },
+    ]);
+  });
 
   test("keeps adjacent bold text separate from a bold URL", () => {
     expect(parseInlineElements("*https://example.com*,*next*")).toEqual([
