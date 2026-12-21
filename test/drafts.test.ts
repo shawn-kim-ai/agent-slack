@@ -52,6 +52,21 @@ describe("padDraftTs", () => {
 });
 
 describe("draftTextToBlocks", () => {
+  test("preserves bold URLs when reading and rebuilding draft blocks", () => {
+    const text = "*https://example.com/pull/123*";
+    const blocks = draftTextToBlocks(text);
+    const draft = parseDraftRecord({ ...rawDraft, blocks });
+    expect(draft?.text).toBe(text);
+    expect(draftTextToBlocks(draft?.text ?? "")).toEqual(blocks);
+  });
+
+  test("keeps wildcard links and nested emphasis together across draft edits", () => {
+    const blocks = draftTextToBlocks("*https://example.com/*/file* This is *_important_*");
+    const draft = parseDraftRecord({ ...rawDraft, blocks });
+    expect(draft?.text).toBe("*https://example.com/*/file* This is _*important*_");
+    expect(draftTextToBlocks(draft?.text ?? "")).toEqual(blocks);
+  });
+
   test("wraps plain text in a rich_text section", () => {
     expect(draftTextToBlocks("hello world")).toEqual([
       {
@@ -89,6 +104,25 @@ describe("parseDraftRecord", () => {
   test("returns null for records without an id", () => {
     expect(parseDraftRecord({ blocks: [] })).toBeNull();
     expect(parseDraftRecord(null)).toBeNull();
+  });
+
+  test("preserves unescaped characters in rich_text draft text", () => {
+    const draft = parseDraftRecord({
+      id: "Dr456",
+      destinations: [{ channel_id: "C123" }],
+      blocks: [
+        {
+          type: "rich_text",
+          elements: [
+            {
+              type: "rich_text_section",
+              elements: [{ type: "text", text: "a < b & c > d &lt;literal&gt;" }],
+            },
+          ],
+        },
+      ],
+    });
+    expect(draft?.text).toBe("a < b & c > d &lt;literal&gt;");
   });
 });
 

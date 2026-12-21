@@ -15,14 +15,22 @@ function isSafeEncodedId(value: string): boolean {
   return ENCODED_ID_PATTERN.test(value);
 }
 
-export function extractMrkdwnFromRichTextBlock(block: unknown): string {
+export function escapeMrkdwnEntities(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+export function extractMrkdwnFromRichTextBlock(
+  block: unknown,
+  options: { escapeEntities?: boolean } = {},
+): string {
+  const plain = options.escapeEntities ? escapeMrkdwnEntities : (text: string) => text;
   if (!isRecord(block)) {
     return "";
   }
   const elements = Array.isArray(block.elements) ? block.elements : [];
   const out: { isList: boolean; isTopLevelRestart: boolean; text: string }[] = [];
   for (const el of elements) {
-    const txt = extractMrkdwnFromRichTextElement(el);
+    const txt = extractMrkdwnFromRichTextElement(el, plain);
     if (txt.trim()) {
       out.push({
         isList: isRecord(el) && el.type === "rich_text_list",
@@ -55,7 +63,7 @@ function isTopLevelOrderedRestart(el: unknown): boolean {
   return !(typeof el.offset === "number" && Number.isFinite(el.offset) && el.offset > 0);
 }
 
-function extractMrkdwnFromRichTextElement(el: unknown): string {
+function extractMrkdwnFromRichTextElement(el: unknown, plain: (text: string) => string): string {
   if (!isRecord(el)) {
     return "";
   }
@@ -64,7 +72,7 @@ function extractMrkdwnFromRichTextElement(el: unknown): string {
   if (t === "rich_text_section") {
     const parts: string[] = [];
     for (const child of Array.isArray(el.elements) ? el.elements : []) {
-      parts.push(extractMrkdwnFromRichTextElement(child));
+      parts.push(extractMrkdwnFromRichTextElement(child, plain));
     }
     return parts.join("");
   }
@@ -72,7 +80,7 @@ function extractMrkdwnFromRichTextElement(el: unknown): string {
   if (t === "rich_text_preformatted") {
     const parts: string[] = [];
     for (const child of Array.isArray(el.elements) ? el.elements : []) {
-      parts.push(extractMrkdwnFromRichTextElement(child));
+      parts.push(extractMrkdwnFromRichTextElement(child, plain));
     }
     const text = parts.join("");
     return text ? `\`\`\`${text}\`\`\`` : "";
@@ -81,7 +89,7 @@ function extractMrkdwnFromRichTextElement(el: unknown): string {
   if (t === "rich_text_quote") {
     const parts: string[] = [];
     for (const child of Array.isArray(el.elements) ? el.elements : []) {
-      parts.push(extractMrkdwnFromRichTextElement(child));
+      parts.push(extractMrkdwnFromRichTextElement(child, plain));
     }
     const text = parts.join("").trim();
     if (!text) {
@@ -102,7 +110,7 @@ function extractMrkdwnFromRichTextElement(el: unknown): string {
     const indentation = "  ".repeat(indent);
     let num = typeof el.offset === "number" && Number.isFinite(el.offset) ? el.offset : 0;
     for (const item of itemEls) {
-      const txt = extractMrkdwnFromRichTextElement(item).trim();
+      const txt = extractMrkdwnFromRichTextElement(item, plain).trim();
       if (!txt) {
         continue;
       }
@@ -114,7 +122,7 @@ function extractMrkdwnFromRichTextElement(el: unknown): string {
   }
 
   if (t === "text") {
-    const raw = getString(el.text);
+    const raw = plain(getString(el.text));
     const style = isRecord(el.style) ? el.style : null;
     if (!style) {
       return raw;
@@ -136,10 +144,18 @@ function extractMrkdwnFromRichTextElement(el: unknown): string {
   }
 
   if (t === "link") {
-    const url = getString(el.url);
-    const text = getString(el.text);
+    const url = plain(getString(el.url));
+    const text = plain(getString(el.text));
     if (!url) {
       return text;
+    }
+    if (
+      (!text || text === url) &&
+      isRecord(el.style) &&
+      el.style.bold &&
+      /^https?:\/\//i.test(url)
+    ) {
+      return `*${url}*`;
     }
     return text ? `<${url}|${text}>` : url;
   }
@@ -172,7 +188,7 @@ function extractMrkdwnFromRichTextElement(el: unknown): string {
   // A pasted Slack message permalink.
   if (t === "message_mention") {
     const url = getString(el.url);
-    return SAFE_URL_PATTERN.test(url) ? `<${url}>` : "";
+    return SAFE_URL_PATTERN.test(url) ? `<${plain(url)}>` : "";
   }
 
   return "";
