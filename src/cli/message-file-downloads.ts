@@ -1,13 +1,9 @@
 import type { SlackAuth } from "../slack/client.ts";
 import type { SlackMessageSummary } from "../slack/messages.ts";
 import { ensureDownloadsDir } from "../lib/tmp-paths.ts";
-import {
-  type DownloadResult,
-  SlackDownloadError,
-  downloadSlackFile,
-  tryDownloadSlackFile,
-  writeDownloadErrorFile,
-} from "../slack/files.ts";
+import { type DownloadResult, SlackDownloadError, writeDownloadErrorFile } from "../slack/files.ts";
+import { DOWNLOAD_CONCURRENCY, createDownloader } from "../slack/parallel-download.ts";
+import { mapLimit } from "../lib/map-limit.ts";
 import { htmlToMarkdown } from "../slack/html-to-md.ts";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -60,15 +56,23 @@ async function downloadCanvasAsMarkdown(input: {
   fileId: string;
   url: string;
   destDir: string;
+  size?: number;
+  download: ReturnType<typeof createDownloader>;
 }): Promise<string> {
-  const htmlPath = await downloadSlackFile({
-    auth: input.auth,
-    url: input.url,
-    destDir: input.destDir,
-    preferredName: `${input.fileId}.html`,
-    options: { allowHtml: true },
-  });
-  const html = await readFile(htmlPath, "utf8");
+  const download = await input.download(
+    {
+      auth: input.auth,
+      url: input.url,
+      destDir: input.destDir,
+      preferredName: `${input.fileId}.html`,
+      options: { allowHtml: true },
+    },
+    input.size,
+  );
+  if (!download.ok) {
+    throw new SlackDownloadError(download.error, download.httpStatus);
+  }
+  const html = await readFile(download.path, "utf8");
   if (looksLikeAuthPage(html)) {
     throw new SlackDownloadError(
       "Downloaded auth/login page instead of canvas content (token may be expired)",
@@ -89,19 +93,30 @@ export async function downloadMessageFiles(input: {
   const downloadedPaths: Record<string, DownloadResult> = {};
   const downloadsDir = await ensureDownloadsDir();
 
-  for (const message of input.messages) {
-    for (const file of message.files ?? []) {
-      if (downloadedPaths[file.id]) {
-        continue;
-      }
+  const unique = new Map<string, NonNullable<SlackMessageSummary["files"]>[number]>();
+  for (const file of input.messages.flatMap((message) => message.files ?? [])) {
+    if (!unique.has(file.id) && (file.url_private_download || file.url_private)) {
+      unique.set(file.id, file);
+    }
+  }
+  const files = [...unique.values()];
+  const warnings: (string | undefined)[] = [];
 
+  const download = createDownloader();
+  let failure: { error: unknown } | undefined;
+
+  // Never rejects: an unexpected error is thrown only after the active downloads have settled.
+  await mapLimit(files, DOWNLOAD_CONCURRENCY, async (file, index) => {
+    if (failure) {
+      return;
+    }
+    try {
       const isCanvas = file.mode != null && CANVAS_MODES.has(file.mode);
-      const url = isCanvas
-        ? file.url_private || file.url_private_download
-        : file.url_private_download || file.url_private;
-      if (!url) {
-        continue;
-      }
+      const url = (
+        isCanvas
+          ? file.url_private || file.url_private_download
+          : file.url_private_download || file.url_private
+      )!;
 
       if (isCanvas) {
         try {
@@ -110,6 +125,8 @@ export async function downloadMessageFiles(input: {
             fileId: file.id,
             url,
             destDir: downloadsDir,
+            size: file.size,
+            download,
           });
           downloadedPaths[file.id] = { ok: true, path };
         } catch (err) {
@@ -127,16 +144,19 @@ export async function downloadMessageFiles(input: {
             httpStatus: err.httpStatus,
             path,
           };
-          console.error(`Warning: skipping file ${file.id}: ${err.message}`);
+          warnings[index] = `Warning: skipping file ${file.id}: ${err.message}`;
         }
       } else {
         const ext = inferFileExtension(file);
-        const result = await tryDownloadSlackFile({
-          auth: input.auth,
-          url,
-          destDir: downloadsDir,
-          preferredName: `${file.id}${ext ? `.${ext}` : ""}`,
-        });
+        const result = await download(
+          {
+            auth: input.auth,
+            url,
+            destDir: downloadsDir,
+            preferredName: `${file.id}${ext ? `.${ext}` : ""}`,
+          },
+          file.size,
+        );
         if (!result.ok) {
           downloadedPaths[file.id] = {
             ...result,
@@ -146,12 +166,24 @@ export async function downloadMessageFiles(input: {
               error: result.error,
             }),
           };
-          console.error(`Warning: skipping file ${file.id}: ${result.error}`);
+          warnings[index] = `Warning: skipping file ${file.id}: ${result.error}`;
         } else {
           downloadedPaths[file.id] = result;
         }
       }
+    } catch (error) {
+      failure ??= { error };
     }
+  });
+
+  // Print in message order, not completion order.
+  for (const warning of warnings) {
+    if (warning) {
+      console.error(warning);
+    }
+  }
+  if (failure) {
+    throw failure.error;
   }
 
   return downloadedPaths;

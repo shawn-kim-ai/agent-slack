@@ -1,12 +1,21 @@
 import type { SlackApiClient, SlackAuth } from "./client.ts";
 import { ensureDownloadsDir } from "../lib/tmp-paths.ts";
 import { resolveChannelId } from "./channels.ts";
-import { tryDownloadSlackFile } from "./files.ts";
+import type { DownloadResult } from "./files.ts";
+import { DOWNLOAD_CONCURRENCY, createDownloader } from "./parallel-download.ts";
 import { inferExt } from "./search-file-ext.ts";
 import { dateToUnixSeconds, resolveUserId } from "./search-query.ts";
-import { asArray, getString, isRecord } from "../lib/object-type-guards.ts";
+import { asArray, getNumber, getString, isRecord } from "../lib/object-type-guards.ts";
 
 export type ContentType = "any" | "text" | "image" | "snippet" | "file";
+
+type FoundFile = { title?: string; mimetype?: string; mode?: string; path: string };
+type Candidate = Omit<FoundFile, "path"> & {
+  id: string;
+  url: string;
+  name: string;
+  size?: number;
+};
 
 export async function searchFilesViaSearchApi(
   client: SlackApiClient,
@@ -17,14 +26,15 @@ export async function searchFilesViaSearchApi(
     contentType: ContentType;
     rawMatches: Record<string, unknown>[];
   },
-): Promise<{ title?: string; mimetype?: string; mode?: string; path: string }[]> {
+): Promise<FoundFile[]> {
   const matches = input.rawMatches;
   if (matches.length === 0) {
     return [];
   }
 
   const downloadsDir = await ensureDownloadsDir();
-  const out: { title?: string; mimetype?: string; mode?: string; path: string }[] = [];
+  const out: FoundFile[] = [];
+  const candidates: Candidate[] = [];
 
   for (const f of matches) {
     const mode = getString(f.mode);
@@ -46,28 +56,12 @@ export async function searchFilesViaSearchApi(
     if (!id) {
       continue;
     }
-    const result = await tryDownloadSlackFile({
-      auth: input.auth,
-      url,
-      destDir: downloadsDir,
-      preferredName: `${id}${ext ? `.${ext}` : ""}`,
-    });
-    if (!result.ok) {
-      console.warn(`Warning: skipping file ${id}: ${result.error}`);
-      continue;
-    }
-    const title = (getString(f.title) || getString(f.name) || "").trim();
-    out.push({
-      title: title || undefined,
-      mimetype,
-      mode,
-      path: result.path,
-    });
-    if (out.length >= input.limit) {
-      break;
-    }
+    const title = (getString(f.title) || getString(f.name) || "").trim() || undefined;
+    const name = `${id}${ext ? `.${ext}` : ""}`;
+    candidates.push({ id, url, name, size: getNumber(f.size), title, mimetype, mode });
   }
 
+  await downloadUntilLimit({ ...input, destDir: downloadsDir, candidates, out });
   return out;
 }
 
@@ -83,7 +77,7 @@ export async function searchFilesInChannelsFallback(
     limit: number;
     contentType: ContentType;
   },
-): Promise<{ title?: string; mimetype?: string; mode?: string; path: string }[]> {
+): Promise<FoundFile[]> {
   const channelIds = await Promise.all(input.channels.map((c) => resolveChannelId(client, c)));
   const userId = input.user ? await resolveUserId(client, input.user) : undefined;
   const queryLower = input.query.trim().toLowerCase();
@@ -92,7 +86,8 @@ export async function searchFilesInChannelsFallback(
   const ts_to = input.before ? dateToUnixSeconds(input.before, "end") : undefined;
 
   const downloadsDir = await ensureDownloadsDir();
-  const out: { title?: string; mimetype?: string; mode?: string; path: string }[] = [];
+  const out: FoundFile[] = [];
+  const download = createDownloader();
 
   for (const channelId of channelIds) {
     let page = 1;
@@ -110,6 +105,7 @@ export async function searchFilesInChannelsFallback(
         break;
       }
 
+      const candidates: Candidate[] = [];
       for (const f of files) {
         const mode = getString(f.mode);
         const mimetype = getString(f.mimetype);
@@ -137,25 +133,14 @@ export async function searchFilesInChannelsFallback(
         if (!id) {
           continue;
         }
-        const result = await tryDownloadSlackFile({
-          auth: input.auth,
-          url,
-          destDir: downloadsDir,
-          preferredName: `${id}${ext ? `.${ext}` : ""}`,
-        });
-        if (!result.ok) {
-          console.warn(`Warning: skipping file ${id}: ${result.error}`);
-          continue;
-        }
-        out.push({
-          title: title || undefined,
-          mimetype,
-          mode,
-          path: result.path,
-        });
-        if (out.length >= input.limit) {
-          return out;
-        }
+        const name = `${id}${ext ? `.${ext}` : ""}`;
+        const size = getNumber(f.size);
+        candidates.push({ id, url, name, size, title: title || undefined, mimetype, mode });
+      }
+
+      await downloadUntilLimit({ ...input, destDir: downloadsDir, candidates, out, download });
+      if (out.length >= input.limit) {
+        return out;
       }
 
       const paging = isRecord(resp)
@@ -172,6 +157,51 @@ export async function searchFilesInChannelsFallback(
   }
 
   return out;
+}
+
+/** Download candidates in parallel until `out` holds `limit` files; a failure lets a later match in. */
+async function downloadUntilLimit(input: {
+  auth: SlackAuth;
+  destDir: string;
+  candidates: Candidate[];
+  limit: number;
+  out: FoundFile[];
+  download?: ReturnType<typeof createDownloader>;
+}): Promise<void> {
+  const { candidates, out, download = createDownloader() } = input;
+  // A non-numeric --limit reaches here as NaN and has always meant no limit.
+  const limit = input.limit || Number.POSITIVE_INFINITY;
+  const byId = new Map<string, Promise<DownloadResult>>();
+  for (let next = 0; next < candidates.length && out.length < limit; ) {
+    // Never more in flight than are still wanted, so no file is fetched that a serial loop would skip.
+    const batch = candidates.slice(next, next + Math.min(DOWNLOAD_CONCURRENCY, limit - out.length));
+    next += batch.length;
+    const settled = await Promise.allSettled(
+      batch.map((c) => {
+        // A repeated id shares one path, so its downloads run one after the other.
+        const run = Promise.resolve(byId.get(c.id)).then(() =>
+          download(
+            { auth: input.auth, url: c.url, destDir: input.destDir, preferredName: c.name },
+            c.size,
+          ),
+        );
+        byId.set(c.id, run);
+        return run;
+      }),
+    );
+    for (const [i, outcome] of settled.entries()) {
+      // Thrown only now, so nothing is still writing when the error is reported.
+      if (outcome.status === "rejected") {
+        throw outcome.reason;
+      }
+      const { id, title, mimetype, mode } = batch[i]!;
+      if (outcome.value.ok) {
+        out.push({ title, mimetype, mode, path: outcome.value.path });
+      } else {
+        console.warn(`Warning: skipping file ${id}: ${outcome.value.error}`);
+      }
+    }
+  }
 }
 
 function passesFileContentTypeFilter(

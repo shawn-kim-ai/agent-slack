@@ -8,6 +8,7 @@ export class SlackDownloadError extends Error {
   constructor(
     message: string,
     public readonly httpStatus?: number,
+    public readonly retryAfterSec?: number,
   ) {
     super(message);
     this.name = "SlackDownloadError";
@@ -16,7 +17,7 @@ export class SlackDownloadError extends Error {
 
 export type DownloadResult =
   | { ok: true; path: string }
-  | { ok: false; error: string; httpStatus?: number; path?: string };
+  | { ok: false; error: string; httpStatus?: number; retryAfterSec?: number; path?: string };
 
 export async function downloadSlackFile(input: {
   auth: SlackAuth;
@@ -54,7 +55,11 @@ export async function downloadSlackFile(input: {
     );
   }
   if (!resp.ok) {
-    throw new SlackDownloadError(`Failed to download file (${resp.status})`, resp.status);
+    throw new SlackDownloadError(
+      `Failed to download file (${resp.status})`,
+      resp.status,
+      Number(resp.headers.get("Retry-After")) || undefined,
+    );
   }
   const contentType = resp.headers.get("content-type") || "";
   if (!options?.allowHtml && contentType.includes("text/html")) {
@@ -96,7 +101,8 @@ export async function tryDownloadSlackFile(
     return { ok: true, path };
   } catch (err) {
     if (err instanceof SlackDownloadError) {
-      return { ok: false, error: err.message, httpStatus: err.httpStatus };
+      const { message: error, httpStatus, retryAfterSec } = err;
+      return { ok: false, error, httpStatus, retryAfterSec };
     }
     throw err;
   }
