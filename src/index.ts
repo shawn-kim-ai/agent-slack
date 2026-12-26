@@ -13,11 +13,7 @@ import { registerUserCommand } from "./cli/user-command.ts";
 import { registerChannelCommand } from "./cli/channel-command.ts";
 import { registerWorkflowCommand } from "./cli/workflow-command.ts";
 import { registerApiCommand } from "./cli/api-command.ts";
-import {
-  backgroundUpdateCheck,
-  cleanupStaleBackupBinary,
-  UPDATE_REFRESH_COMMAND,
-} from "./lib/update.ts";
+import { backgroundUpdateCheck, cleanupStaleBackupBinary } from "./lib/update.ts";
 
 const program = new Command();
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
@@ -74,14 +70,19 @@ registerChannelCommand({ program, ctx });
 registerWorkflowCommand({ program, ctx });
 registerApiCommand({ program, ctx });
 
+// A hook rather than parseAsync, which would change how a failing command is reported.
+const commandDone = new Promise<void>((resolve) => {
+  program.hook("postAction", () => resolve());
+});
+
 program.parse(process.argv);
 if (!process.argv.slice(2).length) {
   program.outputHelp();
 }
 
-// Fire-and-forget background update check (cached notice on stderr, detached refresh).
-// Skip the update commands: no duplicate output, and the refresh must not spawn itself.
+// Fire-and-forget background update check (throttled to once/24h, stderr only).
+// Skip for the update command itself to avoid duplicate output.
 const [subcommand] = process.argv.slice(2);
-if (subcommand && subcommand !== "update" && subcommand !== UPDATE_REFRESH_COMMAND) {
-  backgroundUpdateCheck();
+if (subcommand && subcommand !== "update") {
+  backgroundUpdateCheck(commandDone);
 }
