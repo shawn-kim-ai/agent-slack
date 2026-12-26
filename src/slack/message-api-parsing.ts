@@ -46,6 +46,7 @@ export async function enrichFiles(
           permalink: f.permalink ?? getString(file?.permalink),
           url_private: f.url_private ?? getString(file?.url_private),
           url_private_download: f.url_private_download ?? getString(file?.url_private_download),
+          size: f.size ?? getNumber(file?.size),
           snippet: {
             content: getString(file?.content),
             language: getString(file?.filetype),

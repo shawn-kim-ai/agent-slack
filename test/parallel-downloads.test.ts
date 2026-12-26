@@ -173,6 +173,71 @@ describe("parallel file downloads", () => {
     }
   });
 
+  /** Allows `perWindow` downloads in each window of one second. */
+  function mockWindow(perWindow: number, retryAfter?: number) {
+    let windowStart = 0;
+    let used = 0;
+    const stats = { calls: 0 };
+    globalThis.fetch = (async () => {
+      stats.calls++;
+      await Bun.sleep(5);
+      if (Date.now() - windowStart >= 1000) {
+        windowStart = Date.now();
+        used = 0;
+      }
+      const status = ++used > perWindow ? 429 : 200;
+      const headers = { "content-type": "text/plain", "Retry-After": String(retryAfter ?? 1) };
+      return new Response("ok", { status, headers });
+    }) as unknown as typeof fetch;
+    return stats;
+  }
+
+  test("does not wait when the remaining downloads would then pass the watchdog", async () => {
+    process.env.AGENT_SLACK_COMMAND_TIMEOUT_MS = String(Math.ceil(process.uptime() * 1000) + 3000);
+    const stats = mockWindow(8);
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = await downloadMessageFiles({ auth: AUTH, messages: ids(100).map(messageFor) });
+      expect(Object.values(result).filter((r) => r.ok)).toHaveLength(8);
+      // Refused files are asked for once, plus at most one retry for those that overlapped.
+      expect(stats.calls).toBeLessThanOrEqual(105);
+    } finally {
+      errors.mockRestore();
+      delete process.env.AGENT_SLACK_COMMAND_TIMEOUT_MS;
+    }
+  });
+
+  for (const [name, env, retryAfter, ok] of [
+    ["waits out a short window that parallel downloads hit", undefined, undefined, 20],
+    ["does not wait longer than 10 seconds", undefined, 11, 8],
+    ["keeps a wait limit that the user set", "0", undefined, 8],
+  ] as const) {
+    test(
+      name,
+      async () => {
+        // The test runner has been up longer than a real command.
+        process.env.AGENT_SLACK_COMMAND_TIMEOUT_MS = "100000000";
+        if (env !== undefined) {
+          process.env.AGENT_SLACK_RATE_LIMIT_MAX_WAIT_MS = env;
+        }
+        mockWindow(8, retryAfter);
+        const errors = spyOn(console, "error").mockImplementation(() => {});
+        try {
+          const result = await downloadMessageFiles({
+            auth: AUTH,
+            messages: ids(20).map(messageFor),
+          });
+          expect(Object.values(result).filter((r) => r.ok)).toHaveLength(ok);
+        } finally {
+          errors.mockRestore();
+          delete process.env.AGENT_SLACK_COMMAND_TIMEOUT_MS;
+          delete process.env.AGENT_SLACK_RATE_LIMIT_MAX_WAIT_MS;
+        }
+      },
+      15_000,
+    );
+  }
+
   test("runs large files and files of unknown size one at a time", async () => {
     for (const size of [5 * 1024 * 1024, undefined]) {
       const stats = mockDownloads(() => 200);

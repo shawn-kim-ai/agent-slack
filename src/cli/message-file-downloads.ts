@@ -102,7 +102,7 @@ export async function downloadMessageFiles(input: {
   const files = [...unique.values()];
   const warnings: (string | undefined)[] = [];
 
-  const download = createDownloader();
+  const download = createDownloader(files.length);
   let failure: { error: unknown } | undefined;
 
   // Never rejects: an unexpected error is thrown only after the active downloads have settled.

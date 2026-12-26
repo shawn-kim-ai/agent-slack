@@ -485,6 +485,8 @@ When to use which:
 
 Agents can read those paths directly (e.g. snippets as `.txt`, images as `.png`).
 
+Downloads run in parallel; if Slack rate-limits them, a command waits up to 10 seconds in total for `Retry-After` and continues one at a time, unless you set `AGENT_SLACK_RATE_LIMIT_MAX_WAIT_MS`, which then is the longest single wait (`0` means never wait).
+
 ### Search (messages + files)
 
 ```bash

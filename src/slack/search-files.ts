@@ -61,7 +61,8 @@ export async function searchFilesViaSearchApi(
     candidates.push({ id, url, name, size: getNumber(f.size), title, mimetype, mode });
   }
 
-  await downloadUntilLimit({ ...input, destDir: downloadsDir, candidates, out });
+  const download = createDownloader(Math.min(candidates.length, input.limit || candidates.length));
+  await downloadUntilLimit({ ...input, destDir: downloadsDir, candidates, out, download });
   return out;
 }
 
@@ -87,7 +88,7 @@ export async function searchFilesInChannelsFallback(
 
   const downloadsDir = await ensureDownloadsDir();
   const out: FoundFile[] = [];
-  const download = createDownloader();
+  const download = createDownloader(input.limit);
 
   for (const channelId of channelIds) {
     let page = 1;
@@ -166,9 +167,9 @@ async function downloadUntilLimit(input: {
   candidates: Candidate[];
   limit: number;
   out: FoundFile[];
-  download?: ReturnType<typeof createDownloader>;
+  download: ReturnType<typeof createDownloader>;
 }): Promise<void> {
-  const { candidates, out, download = createDownloader() } = input;
+  const { candidates, out, download } = input;
   // A non-numeric --limit reaches here as NaN and has always meant no limit.
   const limit = input.limit || Number.POSITIVE_INFINITY;
   const byId = new Map<string, Promise<DownloadResult>>();
