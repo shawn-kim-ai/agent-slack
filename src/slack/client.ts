@@ -1,4 +1,4 @@
-import { WebClient } from "@slack/web-api";
+import type * as SlackWebApi from "@slack/web-api";
 import { getUserAgent } from "../lib/version.ts";
 import { normalizeSlackWorkspaceUrl } from "./workspace-url.ts";
 
@@ -72,7 +72,7 @@ function isAbortOrTimeoutError(error: unknown): boolean {
 
 export class SlackApiClient {
   private auth: SlackAuth;
-  private web?: WebClient;
+  private web?: SlackWebApi.WebClient;
   private workspaceUrl?: string;
 
   constructor(auth: SlackAuth, options?: { workspaceUrl?: string }) {
@@ -82,7 +82,9 @@ export class SlackApiClient {
         ? normalizeSlackWorkspaceUrl(options.workspaceUrl)
         : options?.workspaceUrl;
     if (auth.auth_type === "standard") {
-      this.web = new WebClient(auth.token, {
+      // require() here: browser tokens skip the slowest import; construction stays synchronous.
+      const slack = require("@slack/web-api") as typeof SlackWebApi;
+      this.web = new slack.WebClient(auth.token, {
         timeout: getSlackApiTimeoutMs(),
         retryConfig: { retries: 0 },
         rejectRateLimitedCalls: true,
