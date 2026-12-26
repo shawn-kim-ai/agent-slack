@@ -3,7 +3,8 @@ import type { CompactSlackMessage, SlackFileSummary, SlackMessageSummary } from 
 import { fetchMessage, toCompactMessage } from "./messages.ts";
 import { resolveChannelId } from "./channels.ts";
 import { ensureDownloadsDir } from "../lib/tmp-paths.ts";
-import { type ListedFile, tryDownloadSlackFile, writeDownloadErrorFile } from "./files.ts";
+import { tryDownloadSlackFile, writeDownloadErrorFile } from "./files.ts";
+import type { ListedFile } from "./message-compact.ts";
 import { renderSlackMessageContent } from "./render.ts";
 import { parseSlackMessageUrl } from "./url.ts";
 import { inferExt } from "./search-file-ext.ts";

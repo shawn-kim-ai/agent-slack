@@ -3,12 +3,12 @@ import type { SlackMessageSummary } from "../slack/messages.ts";
 import { ensureDownloadsDir } from "../lib/tmp-paths.ts";
 import {
   type DownloadResult,
-  type ListedFile,
   SlackDownloadError,
   downloadSlackFile,
   tryDownloadSlackFile,
   writeDownloadErrorFile,
 } from "../slack/files.ts";
+import type { ListedFile } from "../slack/message-compact.ts";
 import { htmlToMarkdown } from "../slack/html-to-md.ts";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";

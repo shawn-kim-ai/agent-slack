@@ -1,8 +1,11 @@
 import type { SlackMessageSummary } from "./messages.ts";
-import type { ListedFile } from "./files.ts";
+import type { DownloadResult } from "./files.ts";
 import { renderSlackMessageContent } from "./render.ts";
 import { getNumber, getString, isRecord } from "../lib/object-type-guards.ts";
 import { isUserId } from "./user-id.ts";
+
+/** An entry lists the file in output. Without downloads it has no path. */
+export type ListedFile = DownloadResult | { ok: true; path?: undefined };
 
 export type CompactSlackMessage = {
   channel_id: string;
