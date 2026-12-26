@@ -15,7 +15,7 @@ import {
   parseInviteUsersCsv,
   splitEmailsFromInviteTargets,
 } from "../slack/channel-admin.ts";
-import { resolveUserId } from "../slack/users.ts";
+import { resolveUserId, resolveUserIds } from "../slack/users.ts";
 import { parseMsgTarget } from "./targets.ts";
 
 type ChannelListOptions = {
@@ -210,10 +210,10 @@ export function registerChannelCommand(input: { program: Command; ctx: CliContex
 
             const resolvedUserIds: string[] = [];
             const unresolvedUsers: string[] = [];
-            for (const userInput of userInputs) {
-              const userId = await resolveUserId(client, userInput);
+            const userIds = await resolveUserIds(client, userInputs);
+            for (const [index, userId] of userIds.entries()) {
               if (!userId) {
-                unresolvedUsers.push(userInput);
+                unresolvedUsers.push(userInputs[index]!);
                 continue;
               }
               resolvedUserIds.push(userId);
