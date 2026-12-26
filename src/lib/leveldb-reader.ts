@@ -8,7 +8,7 @@
 
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { snappyUncompress } from "hysnappy";
+import { snappyUncompressor } from "hysnappy";
 
 // LevelDB magic number (little-endian): 0xdb4775248b80fb57
 const LEVELDB_MAGIC = Buffer.from([0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xdb]);
@@ -16,6 +16,9 @@ const LEVELDB_MAGIC = Buffer.from([0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xd
 // Block compression types
 const COMPRESSION_NONE = 0;
 const COMPRESSION_SNAPPY = 1;
+
+// One WASM instance for all blocks: creating one per block dominates the read time.
+const snappyUncompress = snappyUncompressor();
 
 // Log record types
 const LOG_RECORD_FULL = 1;
@@ -104,7 +107,8 @@ function decompressBlock(blockData: Buffer, compressionType: number): Buffer {
   if (compressionType === COMPRESSION_SNAPPY) {
     const uncompressedLength = getSnappyUncompressedLength(blockData);
     const result = snappyUncompress(blockData, uncompressedLength);
-    return Buffer.from(result);
+    // The result is already a copy out of WASM memory, so wrap it without copying again.
+    return Buffer.from(result.buffer, result.byteOffset, result.byteLength);
   }
   throw new Error(`Unknown compression type: ${compressionType}`);
 }
@@ -283,7 +287,8 @@ async function parseLogFile(filePath: string): Promise<LevelDBEntry[]> {
     const length = data.readUInt16LE(offset + 4);
     const type = data[offset + 6]!;
 
-    if (length === 0 || offset + 7 + length > data.length) {
+    // A zero-length FIRST record is valid: it fills the last 7 bytes of a block.
+    if ((length === 0 && type === 0) || offset + 7 + length > data.length) {
       offset += remaining;
       pendingRecord = [];
       continue;
@@ -376,14 +381,20 @@ export async function readChromiumLevelDB(dir: string): Promise<LevelDBEntry[]> 
   const sstFiles = files.filter((f) => f.endsWith(".ldb") || f.endsWith(".sst"));
   for (const file of sstFiles) {
     const fileEntries = await parseSSTable(join(dir, file));
-    entries.push(...fileEntries);
+    // Not push(...fileEntries): a spread of ~1M entries throws RangeError.
+    for (const entry of fileEntries) {
+      entries.push(entry);
+    }
   }
 
   // Parse all .log files
   const logFiles = files.filter((f) => f.endsWith(".log"));
   for (const file of logFiles) {
     const fileEntries = await parseLogFile(join(dir, file));
-    entries.push(...fileEntries);
+    // Not push(...fileEntries): a spread of ~1M entries throws RangeError.
+    for (const entry of fileEntries) {
+      entries.push(entry);
+    }
   }
 
   return entries;

@@ -2,6 +2,7 @@ import { describe, expect, test, beforeAll, afterAll } from "bun:test";
 import { readChromiumLevelDB, findKeysContaining } from "../src/lib/leveldb-reader.ts";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { snappyCompressor } from "hysnappy";
 import { tmpdir } from "node:os";
 
 const TEST_DIR = join(tmpdir(), `leveldb-test-${Date.now()}`);
@@ -140,6 +141,47 @@ async function createTestLogFile({ dir, filename, entries }: TestFileOpts) {
 
   const logFile = Buffer.concat([header, batchData]);
   await writeFile(join(dir, filename), logFile);
+}
+
+// SSTable with one snappy data block per entry; `corrupt` truncates that block's stream.
+async function createSnappySSTable(dir: string, blocks: (TestEntry & { corrupt?: boolean })[]) {
+  const compress = snappyCompressor();
+  const parts: Buffer[] = [];
+  let offset = 0;
+  const emit = (data: Buffer, type: number) => {
+    const handle = Buffer.concat([encodeVarint(offset), encodeVarint(data.length)]);
+    parts.push(data, Buffer.from([type, 0, 0, 0, 0]));
+    offset += data.length + 5;
+    return handle;
+  };
+  const block = (key: Buffer, value: Buffer) =>
+    Buffer.concat([
+      encodeVarint(0),
+      encodeVarint(key.length),
+      encodeVarint(value.length),
+      key,
+      value,
+      Buffer.from([0, 0, 0, 0, 1, 0, 0, 0]),
+    ]);
+
+  const index = blocks.map(({ key, value, corrupt }) => {
+    const data = Buffer.from(compress(block(Buffer.from(key), Buffer.from(value))));
+    const handle = emit(corrupt ? data.subarray(0, -3) : data, 1);
+    return block(Buffer.from(key), handle).subarray(0, -8);
+  });
+  const indexHandle = emit(Buffer.concat([...index, Buffer.from([0, 0, 0, 0, 1, 0, 0, 0])]), 0);
+  const footer = Buffer.alloc(48);
+  Buffer.concat([indexHandle, indexHandle]).copy(footer);
+  Buffer.from([0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xdb]).copy(footer, 40);
+  await writeFile(join(dir, "000001.ldb"), Buffer.concat([...parts, footer]));
+}
+
+// Log record: [crc32: 4][length: 2][type: 1][data]
+function logRecord(type: number, data: Buffer): Buffer {
+  const header = Buffer.alloc(7);
+  header.writeUInt16LE(data.length, 4);
+  header[6] = type;
+  return Buffer.concat([header, data]);
 }
 
 function encodeVarint(value: number): Buffer {
@@ -294,6 +336,84 @@ describe("leveldb-reader", () => {
 
       const matches = await findKeysContaining(noMatchDir, Buffer.from("nonexistent"));
       expect(matches.length).toBe(0);
+    });
+  });
+
+  describe("snappy blocks", () => {
+    test("reuses one WASM instance, and later or corrupt blocks do not disturb results", async () => {
+      const dir = join(TEST_DIR, "snappy");
+      await mkdir(dir, { recursive: true });
+      // Small, corrupt, then large: covers a bad stream and WASM memory growth.
+      const blocks = [
+        { key: "a", value: "a".repeat(100) },
+        { key: "b", value: "b".repeat(5000), corrupt: true },
+        { key: "c", value: "c".repeat(300_000) },
+        { key: "d", value: "d".repeat(100) },
+      ];
+      await createSnappySSTable(dir, blocks);
+
+      const { Instance } = WebAssembly;
+      let instances = 0;
+      WebAssembly.Instance = new Proxy(Instance, {
+        construct(target, args: ConstructorParameters<typeof Instance>) {
+          instances++;
+          return new target(...args);
+        },
+      });
+      try {
+        const entries = await readChromiumLevelDB(dir);
+        expect(entries.map((e) => [e.key.toString(), e.value.toString()])).toEqual(
+          blocks.filter((b) => !b.corrupt).map((b) => [b.key, b.value]),
+        );
+        expect(instances).toBe(0);
+      } finally {
+        WebAssembly.Instance = Instance;
+      }
+    });
+  });
+
+  describe("large and split logs", () => {
+    test("reads more entries than a spread argument list can hold", async () => {
+      const dir = join(TEST_DIR, "many-entries");
+      await mkdir(dir, { recursive: true });
+      // One FULL record per 32KB block, each with 10916 empty puts.
+      const perBlock = 10916;
+      const batch = Buffer.alloc(12 + perBlock * 3);
+      for (let i = 12; i < batch.length; i += 3) {
+        batch[i] = 1;
+      }
+      const block = Buffer.alloc(32768);
+      logRecord(1, batch).copy(block);
+      await writeFile(join(dir, "000001.log"), Buffer.concat(Array(80).fill(block)));
+
+      expect((await readChromiumLevelDB(dir)).length).toBe(80 * perBlock);
+    });
+
+    test("keeps a record that starts with an empty FIRST fragment", async () => {
+      const dir = join(TEST_DIR, "empty-first");
+      await mkdir(dir, { recursive: true });
+      const put = (key: string, value: string) =>
+        Buffer.concat([
+          Buffer.alloc(12),
+          Buffer.from([1]),
+          encodeVarint(key.length),
+          Buffer.from(key),
+          encodeVarint(value.length),
+          Buffer.from(value),
+        ]);
+      // The filler leaves exactly 7 bytes in the block: room for a header and no data.
+      const filler = put("pad", "x".repeat(32768 - 7 - 7 - put("pad", "").length - 2));
+      await writeFile(
+        join(dir, "000001.log"),
+        Buffer.concat([
+          logRecord(1, filler),
+          logRecord(2, Buffer.alloc(0)),
+          logRecord(4, put("split", "value")),
+        ]),
+      );
+
+      const keys = (await readChromiumLevelDB(dir)).map((e) => e.key.toString());
+      expect(keys).toEqual(["pad", "split"]);
     });
   });
 
