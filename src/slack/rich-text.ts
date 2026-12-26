@@ -78,10 +78,15 @@ const INLINE_PATTERN = new RegExp(
   ].join("|"),
   "g",
 );
+// `(?!)` switches off the `<…>` alternatives without renumbering the capture groups.
+const NO_ANGLE_PATTERN = new RegExp(INLINE_PATTERN.source.replaceAll("|<", "|(?!)<"), "g");
 
 export function parseInlineElements(text: string): InlineElement[] {
   const elements: InlineElement[] = [];
-  const re = new RegExp(INLINE_PATTERN);
+  let re = new RegExp(INLINE_PATTERN);
+  // With a `>` appended, a `<` that nothing closes matches once instead of
+  // rescanning to the end of the text from every later `<`.
+  const subject = `${text}>`;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
@@ -91,7 +96,13 @@ export function parseInlineElements(text: string): InlineElement[] {
     }
   };
 
-  while ((match = re.exec(text)) !== null) {
+  while ((match = re.exec(subject)) !== null) {
+    if (match.index + match[0].length > text.length) {
+      // That match used the appended `>`, so no real `>` follows it.
+      re = new RegExp(NO_ANGLE_PATTERN);
+      re.lastIndex = match.index;
+      continue;
+    }
     const [
       ,
       code,
