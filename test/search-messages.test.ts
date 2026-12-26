@@ -6,14 +6,14 @@ const auth: SlackAuth = { auth_type: "standard", token: "xoxb-test" };
 const tsList = Array.from({ length: 60 }, (_, i) => `${1700000000 + i}.000001`);
 
 // `reply` can reject a call; it sees the call number and how many calls are in flight.
-async function search(reply: (call: number, inFlight: number) => void = () => {}) {
+async function search(reply: (call: number, inFlight: number) => void = () => {}, latency = 1) {
   const peaks: number[] = [];
   let inFlight = 0;
   const client = {
     api: async (_method: string, params: Record<string, unknown>) => {
       const call = peaks.push(++inFlight);
       const load = inFlight;
-      await new Promise((r) => setTimeout(r, 1));
+      await new Promise((r) => setTimeout(r, latency));
       inFlight--;
       reply(call, load);
       return { messages: [{ ts: params.latest, text: "hi" }] };
@@ -45,11 +45,31 @@ describe("search message hydration", () => {
   });
 
   test("loses nothing to a limit on calls in flight", async () => {
-    for (const max of [1, 2, 3]) {
-      const { found } = await search((_call, load) => load > max && rateLimit());
-      expect(found).toEqual(tsList);
+    const sleeps = spyOn(globalThis, "setTimeout");
+    try {
+      for (const max of [1, 2, 3]) {
+        const { found } = await search((_call, load) => load > max && rateLimit());
+        expect(found).toEqual(tsList);
+      }
+      // A negative delay makes the runtime print a warning on stderr.
+      expect(sleeps.mock.calls.filter((c) => Number(c[1]) < 0)).toEqual([]);
+    } finally {
+      sleeps.mockRestore();
     }
   });
+
+  test("after a rejection, waits out the time that overlapping saved", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const sleeps = spyOn(globalThis, "setTimeout");
+    try {
+      // 10 answered calls of 50 ms take about 500 ms one at a time, and about 150 ms overlapped.
+      await search((call) => call > 10 && rateLimit(), 50);
+      expect(Math.max(...sleeps.mock.calls.map((c) => Number(c[1])))).toBeGreaterThan(150);
+    } finally {
+      sleeps.mockRestore();
+      warn.mockRestore();
+    }
+  }, 30_000);
 
   test("under a quota, still asks for every message and warns once", async () => {
     const warn = spyOn(console, "warn").mockImplementation(() => {});
