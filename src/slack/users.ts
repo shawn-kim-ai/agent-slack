@@ -34,30 +34,29 @@ export async function listUsers(
     (async () => {
       const users: CompactSlackUser[] = [];
       let cursor = options?.cursor;
+      let pageSize = Math.min(200, limit);
+      let botPages = 0;
       while (users.length < limit) {
-        const pageSize = Math.min(200, limit - users.length);
         const resp = await client.api("users.list", { limit: pageSize, cursor });
         const members = asArray(resp.members).filter(isRecord);
-        for (const m of members) {
-          const id = getString(m.id);
-          if (!id) {
-            continue;
-          }
-          if (!includeBots && m.is_bot) {
-            continue;
-          }
-          users.push(toCompactUser(m));
-          if (users.length >= limit) {
-            break;
-          }
+        const eligible = members.filter((m) => getString(m.id) && (includeBots || !m.is_bot));
+        const remaining = limit - users.length;
+        // A server that ignores `limit` cannot be re-read shorter; the size check also ends the loop.
+        if (eligible.length > remaining && members.length <= pageSize) {
+          // next_cursor must point right after the last user we keep, so re-read exactly that far.
+          pageSize = members.indexOf(eligible[remaining - 1]!) + 1;
+          continue;
         }
+        users.push(...eligible.slice(0, remaining).map(toCompactUser));
         const meta = isRecord(resp.response_metadata) ? resp.response_metadata : null;
-        const next = meta ? getString(meta.next_cursor) : undefined;
-        if (!next) {
+        next_cursor = (meta ? getString(meta.next_cursor) : undefined) || undefined;
+        if (!next_cursor) {
           break;
         }
-        cursor = next;
-        next_cursor = next;
+        cursor = next_cursor;
+        // Three pages of only bots mean a long run: stop shrinking, or it costs a call per bot.
+        botPages = eligible.length === 0 ? botPages + 1 : 0;
+        pageSize = botPages >= 3 ? 200 : Math.min(200, limit - users.length);
       }
       return users;
     })(),
@@ -94,36 +93,47 @@ export async function getUser(client: SlackApiClient, input: string): Promise<Co
 }
 
 export async function resolveUserId(client: SlackApiClient, input: string): Promise<string | null> {
-  const trimmed = input.trim();
-  if (isUserId(trimmed)) {
-    return trimmed;
-  }
+  const [userId] = await resolveUserIds(client, [input]);
+  return userId ?? null;
+}
 
-  const looksLikeEmail = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(trimmed) && !trimmed.startsWith("@");
-  if (looksLikeEmail) {
-    try {
-      const byEmail = await client.api("users.lookupByEmail", { email: trimmed });
-      const user = isRecord(byEmail.user) ? byEmail.user : null;
-      const userId = user ? getString(user.id) : undefined;
-      if (userId) {
-        return userId;
-      }
-    } catch {
-      // Fallback to users.list scan below.
+/** Resolve many users with at most one users.list scan. Results follow input order. */
+export async function resolveUserIds(
+  client: SlackApiClient,
+  inputs: string[],
+): Promise<(string | null)[]> {
+  const ids: (string | null)[] = inputs.map(() => null);
+  const pending = new Map<number, (m: Record<string, unknown>) => boolean>();
+
+  for (const [index, input] of inputs.entries()) {
+    const trimmed = input.trim();
+    if (isUserId(trimmed)) {
+      ids[index] = trimmed;
+      continue;
     }
-  }
 
-  const handle = trimmed.startsWith("@") ? trimmed.slice(1) : trimmed;
-  if (!handle) {
-    return null;
-  }
+    const looksLikeEmail = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(trimmed) && !trimmed.startsWith("@");
+    if (looksLikeEmail) {
+      try {
+        const byEmail = await client.api("users.lookupByEmail", { email: trimmed });
+        const user = isRecord(byEmail.user) ? byEmail.user : null;
+        const userId = user ? getString(user.id) : undefined;
+        if (userId) {
+          ids[index] = userId;
+          continue;
+        }
+      } catch {
+        // Fallback to users.list scan below.
+      }
+    }
 
-  const handleLower = handle.toLowerCase();
-  let cursor: string | undefined;
-  for (;;) {
-    const resp = await client.api("users.list", { limit: 200, cursor });
-    const members = asArray(resp.members).filter(isRecord);
-    const found = members.find((m) => {
+    const handle = trimmed.startsWith("@") ? trimmed.slice(1) : trimmed;
+    if (!handle) {
+      continue;
+    }
+
+    const handleLower = handle.toLowerCase();
+    pending.set(index, (m) => {
       if (getString(m.name)?.toLowerCase() === handleLower) {
         return true;
       }
@@ -134,20 +144,27 @@ export async function resolveUserId(client: SlackApiClient, input: string): Prom
       }
       return false;
     });
-    if (found) {
-      const id = getString(found.id);
+  }
+
+  let cursor: string | undefined;
+  while (pending.size > 0) {
+    const resp = await client.api("users.list", { limit: 200, cursor });
+    const members = asArray(resp.members).filter(isRecord);
+    for (const [index, matches] of pending) {
+      const found = members.find(matches);
+      const id = found ? getString(found.id) : undefined;
       if (id) {
-        return id;
+        ids[index] = id;
+        pending.delete(index);
       }
     }
     const meta = isRecord(resp.response_metadata) ? resp.response_metadata : null;
-    const next = meta ? getString(meta.next_cursor) : undefined;
-    if (!next) {
+    cursor = meta ? getString(meta.next_cursor) : undefined;
+    if (!cursor) {
       break;
     }
-    cursor = next;
   }
-  return null;
+  return ids;
 }
 
 async function fetchDmMap(client: SlackApiClient): Promise<Map<string, string>> {
@@ -189,18 +206,13 @@ export async function getDmChannelForUsers(
     throw new Error("Slack supports a maximum of 8 users in a group DM");
   }
 
-  const userIds: string[] = [];
-  for (const input of inputs) {
-    const trimmed = input.trim();
-    if (!trimmed) {
-      continue;
-    }
-    const userId = await resolveUserId(client, trimmed);
+  const wanted = inputs.filter((input) => input.trim());
+  const userIds = (await resolveUserIds(client, wanted)).map((userId, index) => {
     if (!userId) {
-      throw new Error(`Could not resolve user: ${input}`);
+      throw new Error(`Could not resolve user: ${wanted[index]}`);
     }
-    userIds.push(userId);
-  }
+    return userId;
+  });
 
   if (userIds.length === 0) {
     throw new Error("No valid users provided");
