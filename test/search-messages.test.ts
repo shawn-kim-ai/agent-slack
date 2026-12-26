@@ -63,7 +63,7 @@ describe("search message hydration", () => {
         rawMatches,
       });
       expect(result.messages).toHaveLength(8);
-      expect(stats.calls).toBeLessThanOrEqual(8 + 5);
+      expect(stats.calls).toBeLessThanOrEqual(8 + 5 + 1);
       expect(warn.mock.calls).toEqual([[expect.stringContaining("skipped 22 of 30 messages")]]);
     } finally {
       warn.mockRestore();
