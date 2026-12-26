@@ -35,6 +35,7 @@ export async function listUsers(
       const users: CompactSlackUser[] = [];
       let cursor = options?.cursor;
       let pageSize = Math.min(200, limit);
+      let botPages = 0;
       while (users.length < limit) {
         const resp = await client.api("users.list", { limit: pageSize, cursor });
         const members = asArray(resp.members).filter(isRecord);
@@ -53,8 +54,9 @@ export async function listUsers(
           break;
         }
         cursor = next_cursor;
-        // A page of only bots means a bot run: shrinking to what is left would cost a call per bot.
-        pageSize = eligible.length === 0 ? 200 : Math.min(200, limit - users.length);
+        // Three pages of only bots mean a long run: stop shrinking, or it costs a call per bot.
+        botPages = eligible.length === 0 ? botPages + 1 : 0;
+        pageSize = botPages >= 3 ? 200 : Math.min(200, limit - users.length);
       }
       return users;
     })(),

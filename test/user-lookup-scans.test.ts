@@ -177,7 +177,24 @@ describe("user lookup scans", () => {
   test("user list crosses a long run of bots without shrinking the page", async () => {
     const { client, calls } = fakeSlack(directory(1000, (i) => i >= 199 && i < 699));
     expect((await listUsers(client, { limit: 200 })).users).toHaveLength(200);
-    expect(calls.filter((m) => m === "users.list").length).toBeLessThanOrEqual(6);
+    expect(calls.filter((m) => m === "users.list").length).toBeLessThanOrEqual(8);
+  });
+
+  test("user list sends today's page sizes across a short bot run", async () => {
+    const members = directory(400, (i) => i % 100 < 10 && i >= 20);
+    const sizes: number[] = [];
+    const { client } = fakeSlack(members);
+    const api = (client as { api: (m: string, p: Params) => Promise<unknown> }).api;
+    const spy = {
+      api: (method: string, params: Params) => {
+        if (method === "users.list") {
+          sizes.push(params.limit!);
+        }
+        return api(method, params);
+      },
+    };
+    await listUsers(spy as never, { limit: 200 });
+    expect(sizes).toEqual([200, 10, 10]);
   });
 
   test("user list ends when the server ignores limit", async () => {
