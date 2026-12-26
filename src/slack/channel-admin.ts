@@ -35,6 +35,24 @@ export async function createChannel(
   };
 }
 
+// https://docs.slack.dev/reference/methods/conversations.invite
+const MAX_INVITE_USERS = 1000;
+
+// Errors after which the invite may have applied, or more calls make things worse.
+const NO_RETRY_INVITE_ERRORS = new Set([
+  "fatal_error",
+  "internal_error",
+  "ratelimited",
+  "request_timeout",
+  "service_unavailable",
+]);
+
+// True only if Slack answered and refused: without `force`, one refusal means nobody was added.
+function isInviteRefusal(err: unknown): boolean {
+  const data = isRecord(err) && isRecord(err.data) ? err.data : null;
+  return data?.ok === false && !NO_RETRY_INVITE_ERRORS.has(String(data.error));
+}
+
 export async function inviteUsersToChannel(
   client: SlackApiClient,
   input: { channelId: string; userIds: string[] },
@@ -42,20 +60,40 @@ export async function inviteUsersToChannel(
   const invitedUserIds: string[] = [];
   const alreadyInChannelUserIds: string[] = [];
 
-  for (const userId of input.userIds) {
-    try {
-      await client.api("conversations.invite", {
-        channel: input.channelId,
-        users: userId,
-      });
-      invitedUserIds.push(userId);
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (message.includes("already_in_channel")) {
-        alreadyInChannelUserIds.push(userId);
+  for (let start = 0; start < input.userIds.length; start += MAX_INVITE_USERS) {
+    const chunk = input.userIds.slice(start, start + MAX_INVITE_USERS);
+
+    // Two inputs can resolve to one ID; only the loop reports the second as already in channel.
+    if (chunk.length > 1 && new Set(chunk).size === chunk.length) {
+      try {
+        await client.api("conversations.invite", {
+          channel: input.channelId,
+          users: chunk.join(","),
+        });
+        invitedUserIds.push(...chunk);
         continue;
+      } catch (err: unknown) {
+        if (!isInviteRefusal(err)) {
+          throw err;
+        }
       }
-      throw err;
+    }
+
+    for (const userId of chunk) {
+      try {
+        await client.api("conversations.invite", {
+          channel: input.channelId,
+          users: userId,
+        });
+        invitedUserIds.push(userId);
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (message.includes("already_in_channel")) {
+          alreadyInChannelUserIds.push(userId);
+          continue;
+        }
+        throw err;
+      }
     }
   }
 
