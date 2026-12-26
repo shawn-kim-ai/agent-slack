@@ -1,6 +1,11 @@
 import { CREDENTIALS_FILE, KEYCHAIN_SERVICE } from "./paths.ts";
 import { readJsonFile, writeJsonFile } from "../lib/fs.ts";
-import { CredentialsSchema, type Credentials, type Workspace } from "./schema.ts";
+import {
+  CredentialsSchema,
+  type Credentials,
+  type Workspace,
+  type WorkspaceInfo,
+} from "./schema.ts";
 import { keychainGet, keychainSet } from "./keychain.ts";
 import {
   DPAPI_PLACEHOLDER,
@@ -238,21 +243,64 @@ export async function removeWorkspace(workspaceUrl: string): Promise<void> {
   await saveCredentials(creds);
 }
 
+// Narrow reads for lookups only. Writers must use loadCredentials.
+
+// The macOS file as stored, secrets still placeholders. Null means: use loadCredentials.
+async function readMacStoredCredentials(): Promise<Credentials | null> {
+  if (!IS_MACOS) {
+    return null;
+  }
+  const parsed = CredentialsSchema.safeParse(await readJsonFile<unknown>(CREDENTIALS_FILE));
+  return parsed.success ? parsed.data : null;
+}
+
+// Null if any keychain read fails, so the caller can fall back to loadCredentials.
+function readMacWorkspaceSecrets(w: Workspace): Workspace | null {
+  const url = normalizeWorkspaceUrl(w.workspace_url);
+  if (w.auth.auth_type === "standard") {
+    const token = keychainGet(`token:${url}`, KEYCHAIN_SERVICE);
+    return token ? { ...w, auth: { auth_type: "standard", token } } : null;
+  }
+  const xoxc = keychainGet(`xoxc:${url}`, KEYCHAIN_SERVICE);
+  const xoxd = xoxc && keychainGet("xoxd", KEYCHAIN_SERVICE);
+  return xoxc && xoxd
+    ? { ...w, auth: { auth_type: "browser", xoxc_token: xoxc, xoxd_cookie: xoxd } }
+    : null;
+}
+
+// Each keychain read spawns a process, so read only the picked workspace's secrets.
+async function findWorkspace(
+  pick: (creds: Credentials) => Workspace | undefined,
+): Promise<Workspace | null> {
+  const stored = await readMacStoredCredentials();
+  const match = stored ? pick(stored) : undefined;
+  const narrow = match ? readMacWorkspaceSecrets(match) : null;
+  return narrow ?? pick(await loadCredentials()) ?? null;
+}
+
+/** Workspace names and URLs without secrets. */
+export async function loadWorkspaceIndex(): Promise<{
+  default_workspace_url?: string;
+  workspaces: WorkspaceInfo[];
+}> {
+  const creds = (await readMacStoredCredentials()) ?? (await loadCredentials());
+  return {
+    default_workspace_url: creds.default_workspace_url,
+    workspaces: creds.workspaces.map(({ auth: _auth, ...info }) => info),
+  };
+}
+
 export async function resolveWorkspaceForUrl(workspaceUrl: string): Promise<Workspace | null> {
-  const creds = await loadCredentials();
   const normalized = normalizeWorkspaceUrl(workspaceUrl);
-  return (
-    creds.workspaces.find((w) => normalizeWorkspaceUrl(w.workspace_url) === normalized) ?? null
+  return findWorkspace((creds) =>
+    creds.workspaces.find((w) => normalizeWorkspaceUrl(w.workspace_url) === normalized),
   );
 }
 
 export async function resolveDefaultWorkspace(): Promise<Workspace | null> {
-  const creds = await loadCredentials();
-  if (creds.default_workspace_url) {
-    const byDefault = creds.workspaces.find((w) => w.workspace_url === creds.default_workspace_url);
-    if (byDefault) {
-      return byDefault;
-    }
-  }
-  return creds.workspaces[0] ?? null;
+  return findWorkspace(
+    (creds) =>
+      creds.workspaces.find((w) => w.workspace_url === creds.default_workspace_url) ??
+      creds.workspaces[0],
+  );
 }
