@@ -1,5 +1,6 @@
 import type { SlackApiClient } from "./client.ts";
 import { asArray, getString, isRecord } from "../lib/object-type-guards.ts";
+import { isStillNamed, recallNames, rememberNames, type NameEntry } from "./name-cache.ts";
 import { isUserId } from "./user-id.ts";
 
 export type CompactSlackUser = {
@@ -104,6 +105,7 @@ export async function resolveUserIds(
 ): Promise<(string | null)[]> {
   const ids: (string | null)[] = inputs.map(() => null);
   const pending = new Map<number, (m: Record<string, unknown>) => boolean>();
+  const handles = new Map<number, string>(); // emails are never remembered
 
   for (const [index, input] of inputs.entries()) {
     const trimmed = input.trim();
@@ -133,6 +135,9 @@ export async function resolveUserIds(
     }
 
     const handleLower = handle.toLowerCase();
+    if (!looksLikeEmail) {
+      handles.set(index, handleLower);
+    }
     pending.set(index, (m) => {
       if (getString(m.name)?.toLowerCase() === handleLower) {
         return true;
@@ -146,9 +151,14 @@ export async function resolveUserIds(
     });
   }
 
+  const changes = new Map<string, NameEntry | null>();
+  await resolveRemembered(client, { ids, pending, handles, changes });
+
   let cursor: string | undefined;
+  let pages = 0;
   while (pending.size > 0) {
     const resp = await client.api("users.list", { limit: 200, cursor });
+    pages++;
     const members = asArray(resp.members).filter(isRecord);
     for (const [index, matches] of pending) {
       const found = members.find(matches);
@@ -156,6 +166,10 @@ export async function resolveUserIds(
       if (id) {
         ids[index] = id;
         pending.delete(index);
+        const handle = handles.get(index);
+        if (handle && !found!.deleted) {
+          changes.set(handle, { id, pages });
+        }
       }
     }
     const meta = isRecord(resp.response_metadata) ? resp.response_metadata : null;
@@ -164,7 +178,44 @@ export async function resolveUserIds(
       break;
     }
   }
+  await rememberNames(client, { kind: "users", changes });
   return ids;
+}
+
+/** Fill `ids` from remembered handles that Slack confirms. The rest stay pending. */
+async function resolveRemembered(
+  client: SlackApiClient,
+  state: {
+    ids: (string | null)[];
+    pending: Map<number, unknown>;
+    handles: Map<number, string>;
+    changes: Map<string, NameEntry | null>;
+  },
+): Promise<void> {
+  const { ids, pending, handles, changes } = state;
+  // One unknown name forces the scan, which then answers every name at no extra cost.
+  if (pending.size === 0 || pending.size !== handles.size) {
+    return;
+  }
+  const remembered = await recallNames(client, "users");
+  const known = [...handles].flatMap(([index, name]) => {
+    const entry = remembered.get(name);
+    return entry ? [{ index, name, ...entry }] : [];
+  });
+  // Never spend more calls checking than the scan needed.
+  if (known.length !== pending.size || known.length > Math.max(...known.map((k) => k.pages))) {
+    return;
+  }
+  await Promise.all(
+    known.map(async ({ index, name, id }) => {
+      if (await isStillNamed(client, { kind: "users", id, name })) {
+        ids[index] = id;
+        pending.delete(index);
+      } else {
+        changes.set(name, null);
+      }
+    }),
+  );
 }
 
 async function fetchDmMap(client: SlackApiClient): Promise<Map<string, string>> {
