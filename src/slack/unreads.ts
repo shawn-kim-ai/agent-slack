@@ -64,6 +64,17 @@ export async function fetchUnreads(
 
   const withUnreads = allEntries.filter((c) => c.has_unreads);
 
+  // client.counts has every joined conversation, so we know if one users.conversations page holds them
+  // all. It is one round trip, as conversations.info is; more pages would be slower.
+  const listing: Promise<Map<string, Record<string, unknown>>> =
+    withUnreads.length > 20 && allEntries.length <= 999
+      ? listMemberships(client)
+      : Promise.resolve(new Map());
+
+  let firstError: unknown;
+  let namesFailed = 0;
+  let messagesFailed = 0;
+
   // Resolve channel info and fetch messages in parallel
   const channelInfos = await Promise.all(
     withUnreads.map(async (entry) => {
@@ -72,11 +83,14 @@ export async function fetchUnreads(
         let name: string | undefined;
         let { type } = entry;
         try {
-          const info = await client.api("conversations.info", {
-            channel: entry.id,
-          });
-          const ch = isRecord(info.channel) ? info.channel : null;
-          if (ch) {
+          let ch: unknown = (await listing).get(entry.id);
+          if (!ch) {
+            const info = await client.api("conversations.info", {
+              channel: entry.id,
+            });
+            ch = info.channel;
+          }
+          if (isRecord(ch)) {
             name = getString(ch.name) ?? getString(ch.name_normalized) ?? undefined;
             if (ch.is_im) {
               type = "dm";
@@ -91,8 +105,9 @@ export async function fetchUnreads(
                     getString(u?.real_name) ||
                     getString(u?.name) ||
                     undefined;
-                } catch {
-                  // ignore
+                } catch (error) {
+                  firstError ??= error;
+                  namesFailed++;
                 }
               }
             } else if (ch.is_mpim) {
@@ -103,8 +118,9 @@ export async function fetchUnreads(
               type = "channel";
             }
           }
-        } catch {
-          // ignore - name will remain undefined
+        } catch (error) {
+          firstError ??= error;
+          namesFailed++;
         }
         return { name, type };
       })();
@@ -182,8 +198,9 @@ export async function fetchUnreads(
 
             // Sort chronologically (oldest first)
             messages.sort((a, b) => Number.parseFloat(a.ts) - Number.parseFloat(b.ts));
-          } catch {
-            // ignore
+          } catch (error) {
+            firstError ??= error;
+            messagesFailed++;
           }
         }
         return { messages, unreadCount };
@@ -203,6 +220,13 @@ export async function fetchUnreads(
     }),
   );
 
+  if (namesFailed || messagesFailed) {
+    const reason = firstError instanceof Error ? firstError.message : String(firstError);
+    console.error(
+      `Warning: ${withUnreads.length} unread conversations; could not load ${namesFailed} names and ${messagesFailed} message lists. First error: ${reason}`,
+    );
+  }
+
   // Sort: mentions first, then by unread count
   channelInfos.sort((a, b) => {
     if (a.mention_count !== b.mention_count) {
@@ -221,6 +245,31 @@ export async function fetchUnreads(
     : null;
 
   return { channels: channelInfos, threads: threadInfo };
+}
+
+/**
+ * One page of users.conversations, keyed by id. Best effort: ids it does not return, or all of them if
+ * it fails (e.g. enterprise_is_restricted), need conversations.info.
+ */
+async function listMemberships(
+  client: SlackApiClient,
+): Promise<Map<string, Record<string, unknown>>> {
+  const found = new Map<string, Record<string, unknown>>();
+  try {
+    const resp = await client.api("users.conversations", {
+      types: "public_channel,private_channel,im,mpim",
+      limit: 999,
+    });
+    for (const ch of asArray(resp.channels).filter(isRecord)) {
+      const id = getString(ch.id);
+      if (id && (ch.is_im || ch.name || ch.name_normalized)) {
+        found.set(id, ch);
+      }
+    }
+  } catch {
+    // conversations.info covers every id
+  }
+  return found;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
