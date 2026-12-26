@@ -80,5 +80,5 @@ for surface in source built; do
   jq -e '.channel_id == "D11111111" and (.messages | length == 1) and .messages[0].ts == "1700000000.000001" and .messages[0].content == "Hello *agent*"' "$evidence/$surface-list.out" >/dev/null
   jq -e '.messages | length == 1 and .[0].ts == "1700000000.000001" and .[0].content == "Hello *agent*"' "$evidence/$surface-search.out" >/dev/null
 done
-jq -se 'length == 8 and ([.[] | select(.path == "/api/conversations.history")] | length == 6) and ([.[] | select(.path == "/api/conversations.info")] | length == 2) and all(.[]; .params.channel == ["D11111111"])' "$evidence/requests.jsonl" >/dev/null
+jq -se 'length == 6 and ([.[] | select(.path == "/api/conversations.history")] | length == 6) and ([.[] | select(.path == "/api/conversations.info")] | length == 0) and all(.[]; .params.channel == ["D11111111"])' "$evidence/requests.jsonl" >/dev/null
 printf 'Offline proof passed. Evidence: %s\n' "$evidence"

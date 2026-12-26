@@ -25,7 +25,7 @@ For live mode, run `auth test` as shown below and retain only `ok`, `user_id`, a
 
 ## Drive
 
-Offline proof runs help, version, missing-text validation, safe-mode edit and delete guards, the CI safe-mode send guard, and `message get`, `message list`, and channel-scoped message search against the stub on both primary targets. It checks exit codes, output content, six history requests, and two channel-info requests. The commands and response JSON are in the evidence directory. Other feature paths need their own proof. See the feature map.
+Offline proof runs help, version, missing-text validation, safe-mode edit and delete guards, the CI safe-mode send guard, and `message get`, `message list`, and channel-scoped message search against the stub on both primary targets. It checks exit codes, output content, six history requests, and zero channel-info requests. The commands and response JSON are in the evidence directory. Other feature paths need their own proof. See the feature map.
 
 ### Live mode for the coordinator only
 
