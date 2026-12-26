@@ -158,6 +158,8 @@ export async function handleMessageList(input: {
         const threadMessages = await fetchThread(client, {
           channelId: ref.channel_id,
           threadTs: rootTs,
+          oldest: input.options.oldest?.trim(),
+          latest: input.options.latest?.trim(),
           includeReactions,
         });
         const downloadedPaths = await downloadMessageFiles({ auth, messages: threadMessages });
@@ -259,6 +261,8 @@ export async function handleMessageList(input: {
       const threadMessages = await fetchThread(client, {
         channelId,
         threadTs: rootTs,
+        oldest: input.options.oldest?.trim(),
+        latest: input.options.latest?.trim(),
         includeReactions,
       });
       const downloadedPaths = await downloadMessageFiles({ auth, messages: threadMessages });
