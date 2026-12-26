@@ -97,7 +97,7 @@ describe("search under faults", () => {
     } finally {
       warn.mockRestore();
     }
-  });
+  }, 30_000);
 });
 
 // The reference is the old loop: one message at a time, downloading before the next one.

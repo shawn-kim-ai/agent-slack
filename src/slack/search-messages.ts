@@ -75,12 +75,10 @@ export async function searchMessagesViaSearchApi(
 
   let skipped = 0;
   let firstError: unknown;
-  const safe = burstSafeClient(client);
+  const plan = filePlan(input.contentType, input.download);
+  let filesSeen = 0;
+  const safe = burstSafeClient(client, () => filesSeen);
   const fetched = await mapLimit(messageRefs, CONCURRENCY, async (ref) => {
-    if (safe.historyLimited()) {
-      skipped++;
-      return null;
-    }
     try {
       const parsed =
         ref.permalink && typeof ref.permalink === "string"
@@ -93,7 +91,7 @@ export async function searchMessagesViaSearchApi(
             })()
           : null;
 
-      const full = await fetchMessage(safe.client, {
+      const full = await fetchMessage(safe, {
         ref: {
           workspace_url: parsed?.workspace_url ?? input.workspace_url ?? "",
           channel_id: ref.channel_id,
@@ -102,6 +100,7 @@ export async function searchMessagesViaSearchApi(
           raw: parsed?.raw ?? ref.permalink ?? `${ref.channel_id}:${ref.message_ts}`,
         },
       });
+      filesSeen += input.download ? (full.files?.length ?? 0) : 0;
       return { full, permalink: ref.permalink };
     } catch (error) {
       skipped++;
@@ -115,26 +114,19 @@ export async function searchMessagesViaSearchApi(
       `Warning: skipped ${skipped} of ${messageRefs.length} messages that could not be fetched; results may be incomplete: ${detail}`,
     );
   }
-  const found = fetched.filter((m) => m !== null);
-
-  const downloadedPaths = input.download
-    ? await downloadFilesForMessages(
-        input.auth,
-        found.map((m) => m.full),
-      )
-    : {};
+  const shown = fetched.flatMap((m) => {
+    const files = m && plan.list(m.full);
+    return files ? [{ ...m, files }] : [];
+  });
+  const downloadedPaths = await downloadFiles(input.auth, plan.wanted);
   const resolvedMessages: SlackMessageSummary[] = [];
   const out: SearchCompactMessage[] = [];
 
-  const pathsSoFar = pathsInMessageOrder(downloadedPaths);
-  for (const { full, permalink } of found) {
-    const compact = toCompactMessage(full, {
-      maxBodyChars: input.maxContentChars,
-      downloadedPaths: pathsSoFar(full),
-    });
-    if (!passesContentTypeFilter(compact, input.contentType)) {
-      continue;
-    }
+  for (const { full, files, permalink } of shown) {
+    const compact = toCompactMessage(
+      { ...full, files },
+      { maxBodyChars: input.maxContentChars, downloadedPaths },
+    );
     resolvedMessages.push(full);
     out.push(toSearchCompactMessage(compact, permalink));
   }
@@ -183,9 +175,8 @@ export async function searchMessagesInChannelsFallback(
   const afterSec = input.after ? dateToUnixSeconds(input.after, "start") : null;
   const beforeSec = input.before ? dateToUnixSeconds(input.before, "end") : null;
 
-  const candidates: { summary: SlackMessageSummary; matches: boolean }[] = [];
-  const downloadableIds = new Set<string>();
-  let matchCount = 0;
+  const plan = filePlan(input.contentType, input.download);
+  const shown: { summary: SlackMessageSummary; files: SlackFileSummary[] }[] = [];
   let fetchedAnyPage = false;
 
   channelLoop: for (const channelId of channelIds) {
@@ -240,16 +231,12 @@ export async function searchMessagesInChannelsFallback(
           continue;
         }
 
-        // Same answer as after downloading: a file counts once any message so far had its URL.
-        for (const f of input.download ? (summary.files ?? []) : []) {
-          if (downloadUrl(f)) {
-            downloadableIds.add(f.id);
-          }
+        const files = plan.list(summary);
+        if (!files) {
+          continue;
         }
-        const files = summary.files?.filter((f) => downloadableIds.has(f.id));
-        const matches = passesContentTypeFilter({ files }, input.contentType);
-        candidates.push({ summary, matches });
-        if (matches && ++matchCount >= input.limit) {
+        shown.push({ summary, files });
+        if (shown.length >= input.limit) {
           break channelLoop;
         }
       }
@@ -262,24 +249,14 @@ export async function searchMessagesInChannelsFallback(
     }
   }
 
-  const downloadedPaths = input.download
-    ? await downloadFilesForMessages(
-        input.auth,
-        candidates.map((c) => c.summary),
-      )
-    : {};
+  const downloadedPaths = await downloadFiles(input.auth, plan.wanted);
   const matchedSummaries: SlackMessageSummary[] = [];
   const results: SearchCompactMessage[] = [];
-  const pathsSoFar = pathsInMessageOrder(downloadedPaths);
-  for (const { summary, matches } of candidates) {
-    const paths = pathsSoFar(summary);
-    if (!matches) {
-      continue;
-    }
-    const compact = toCompactMessage(summary, {
-      maxBodyChars: input.maxContentChars,
-      downloadedPaths: paths,
-    });
+  for (const { summary, files } of shown) {
+    const compact = toCompactMessage(
+      { ...summary, files },
+      { maxBodyChars: input.maxContentChars, downloadedPaths },
+    );
     matchedSummaries.push(summary);
     results.push(toSearchCompactMessage(compact));
   }
@@ -342,18 +319,39 @@ function downloadUrl(f: SlackFileSummary): string | undefined {
   return f.url_private_download || f.url_private;
 }
 
-async function downloadFilesForMessages(
-  auth: SlackAuth,
-  messages: SlackMessageSummary[],
-): Promise<Record<string, DownloadResult>> {
-  const destDir = await ensureDownloadsDir();
-  const unique = new Map<string, SlackFileSummary>();
-  for (const f of messages.flatMap((m) => m.files ?? [])) {
-    if (!unique.has(f.id) && downloadUrl(f)) {
-      unique.set(f.id, f);
+// Decides, message by message in result order and before any download, which files a shown message
+// lists. A file counts once any message so far had its URL, even a message we did not show.
+function filePlan(contentType: ContentType, download: boolean) {
+  const urlFiles = new Map<string, SlackFileSummary>();
+  const wanted = new Map<string, SlackFileSummary>();
+  const list = (message: SlackMessageSummary): SlackFileSummary[] | null => {
+    const files = download ? (message.files ?? []) : [];
+    for (const f of files) {
+      if (!urlFiles.has(f.id) && downloadUrl(f)) {
+        urlFiles.set(f.id, f);
+      }
     }
+    const listed = files.filter((f) => urlFiles.has(f.id));
+    if (!passesContentTypeFilter({ files: listed }, contentType)) {
+      return null;
+    }
+    for (const { id } of listed) {
+      wanted.set(id, urlFiles.get(id)!);
+    }
+    return listed;
+  };
+  return { list, wanted };
+}
+
+async function downloadFiles(
+  auth: SlackAuth,
+  wanted: Map<string, SlackFileSummary>,
+): Promise<Record<string, DownloadResult>> {
+  if (wanted.size === 0) {
+    return {};
   }
-  const files = [...unique.values()];
+  const destDir = await ensureDownloadsDir();
+  const files = [...wanted.values()];
   const download = (f: SlackFileSummary) => {
     const ext = inferExt(f);
     return tryDownloadSlackFile({
@@ -388,18 +386,6 @@ async function downloadFilesForMessages(
     console.warn(`Warning: file ${f.id}: ${result.error}`);
   }
   return downloaded;
-}
-
-function pathsInMessageOrder(all: Record<string, DownloadResult>) {
-  const soFar: Record<string, DownloadResult> = {};
-  return (message: SlackMessageSummary) => {
-    for (const f of message.files ?? []) {
-      if (downloadUrl(f) && all[f.id]) {
-        soFar[f.id] = all[f.id]!;
-      }
-    }
-    return soFar;
-  };
 }
 
 function messageSummaryFromApiMessage(

@@ -47,7 +47,7 @@ describe("search message hydration", () => {
     expect(result.messages.map((m) => m.ts)).toEqual(tsList);
   });
 
-  test("stops after a rate limit and warns once with the skipped count", async () => {
+  test("after a quota limit, still asks for every message, like a one-at-a-time run", async () => {
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
       const { client, stats } = fakeClient((call, ts) => {
@@ -63,12 +63,13 @@ describe("search message hydration", () => {
         rawMatches,
       });
       expect(result.messages).toHaveLength(8);
-      expect(stats.calls).toBeLessThanOrEqual(8 + 5 + 1);
+      expect(stats.calls).toBeGreaterThanOrEqual(30);
+      expect(stats.calls).toBeLessThanOrEqual(30 + 5);
       expect(warn.mock.calls).toEqual([[expect.stringContaining("skipped 22 of 30 messages")]]);
     } finally {
       warn.mockRestore();
     }
-  });
+  }, 30_000);
 
   test("downloads a file shared by several matches once, in both search paths", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-slack-search-"));

@@ -24,22 +24,31 @@ function isDroppedCall(error: unknown): boolean {
 
 /**
  * For overlapped calls: a dropped call is retried once. After a 429, which overlapping may have
- * caused, every call runs alone and the rejected ones get one more try.
+ * caused, every call runs alone and the rejected ones get one more try. `downloads` is how many
+ * files a one-at-a-time run would have downloaded between the calls made so far.
  */
-export function burstSafeClient(client: SlackApiClient) {
+export function burstSafeClient(client: SlackApiClient, downloads: () => number): SlackApiClient {
   const overlapped = new Set<Promise<unknown>>();
   let queue: Promise<unknown> = Promise.resolve();
   let serial = false;
-  let historyLimit: unknown;
+  const started = Date.now();
+  let busy = 0;
+  let answered = 0;
+  let caughtUp = false;
 
   const api = async (method: string, params: Record<string, unknown>) => {
-    const send = () =>
-      client.api(method, params).catch((error: unknown) => {
+    const send = async () => {
+      const sent = Date.now();
+      const response = await client.api(method, params).catch((error: unknown) => {
         if (!isDroppedCall(error)) {
           throw error;
         }
         return client.api(method, params);
       });
+      busy += Date.now() - sent;
+      answered++;
+      return response;
+    };
     if (!serial) {
       const call = send();
       overlapped.add(call);
@@ -56,25 +65,18 @@ export function burstSafeClient(client: SlackApiClient) {
     }
     const alone = queue.then(async () => {
       await Promise.allSettled(overlapped);
-      if (method === "conversations.history" && historyLimit) {
-        throw historyLimit;
+      if (!caughtUp) {
+        caughtUp = true;
+        // A quota refills with time: wait as long as one-at-a-time calls would have taken so far.
+        // The extra 1.2s is one refill at Slack's ~50 a minute, for downloads still to come.
+        const serialMs = busy * (1 + downloads() / Math.max(answered, 1)) + 1200;
+        await new Promise((r) => setTimeout(r, serialMs - (Date.now() - started)));
       }
-      try {
-        return await send();
-      } catch (error) {
-        // Rate limited with nothing else in flight: a real quota, not a burst.
-        if (method === "conversations.history" && isSlackRateLimitError(error)) {
-          historyLimit = error;
-        }
-        throw error;
-      }
+      return send();
     });
     queue = alone.catch(() => {});
     return alone;
   };
 
-  return {
-    client: { api } as unknown as SlackApiClient,
-    historyLimited: () => Boolean(historyLimit),
-  };
+  return { api } as unknown as SlackApiClient;
 }
