@@ -506,6 +506,13 @@ agent-slack search messages "stably ai" --user "@stablyai" --channel general
 agent-slack search files "testing" --content-type snippet --limit 10
 ```
 
+`search messages` and `search all` fetch each found message again. Pass `--fast` to show the messages as Slack's search returns them, which is much quicker. It still fetches a message when the search result alone cannot show it. Two things can differ from the default:
+
+- The author of a bot message: `bot_id` is missing, and `user_id` sometimes appears instead.
+- Recent edits and deletions may not show.
+
+`--fast` has no effect with `--channel`, which does not fetch messages again.
+
 Tips:
 
 - For reliable results, include `--channel ...` (channel-scoped search scans history/files and filters locally).

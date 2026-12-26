@@ -27,6 +27,7 @@ export type SearchOptions = {
   limit?: number;
   max_content_chars?: number;
   download?: boolean;
+  fast?: boolean;
   resolve_users?: boolean;
   refresh_users?: boolean;
 };
@@ -106,6 +107,7 @@ export async function searchSlack(input: {
         contentType,
         download,
         rawMatches,
+        fast: input.options.fast,
         resolveUsers: input.options.resolve_users,
         refreshUsers: input.options.refresh_users,
       });
