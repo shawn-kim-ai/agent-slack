@@ -44,12 +44,25 @@ export async function fetchLaterItems(
   let allRawItems: Record<string, unknown>[] = [];
   let counts: Record<string, unknown> = {};
   let nextCursor: string | undefined;
+  // Without this filter Slack returns no completed items. Counts-only keeps the plain request.
+  let filter = stateFilter === "completed" && !countsOnly ? "completed" : undefined;
 
   while (true) {
-    const resp = await client.api("saved.list", {
-      limit: 50,
-      cursor: currentCursor,
-    });
+    let resp: Record<string, unknown>;
+    try {
+      resp = await client.api("saved.list", {
+        limit: 50,
+        cursor: currentCursor,
+        ...(filter ? { filter } : {}),
+      });
+    } catch (error) {
+      // Slack refused the filtered first request: ask the plain way. Later pages belong to the filtered list.
+      if (!filter || currentCursor !== options?.cursor || !isSlackRefusal(error)) {
+        throw error;
+      }
+      filter = undefined;
+      continue;
+    }
 
     if (!currentCursor) {
       counts = isRecord(resp.counts) ? resp.counts : {};
@@ -327,6 +340,12 @@ function getNext9am(daysFromNow: number): number {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+// Slack answered with an error code; timeouts and rate limits are not refusals.
+function isSlackRefusal(error: unknown): boolean {
+  const data = isRecord(error) && isRecord(error.data) ? error.data : undefined;
+  return typeof data?.error === "string" && data.error !== "ratelimited";
 }
 
 function asArray(value: unknown): unknown[] {

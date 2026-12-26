@@ -512,3 +512,90 @@ describe("fetchLaterItems channel names", () => {
     }
   });
 });
+
+describe("fetchLaterItems completed", () => {
+  // Like real Slack: completed items come back only when asked for with filter=completed.
+  function fakeSlack(refuse?: (params: Record<string, unknown>) => Error | undefined) {
+    const listCalls: Record<string, unknown>[] = [];
+    const item = (state: string, i: number) => ({
+      item_id: "C1",
+      item_type: "message",
+      ts: `${i}.1`,
+      state,
+    });
+    const open = Array.from({ length: 120 }, (_, i) => item("in_progress", i));
+    const done = Array.from({ length: 3 }, (_, i) => item("completed", 200 + i));
+    const client = {
+      api: async (method: string, params: Record<string, unknown> = {}) => {
+        if (method !== "saved.list") {
+          return {};
+        }
+        listCalls.push(params);
+        const error = refuse?.(params);
+        if (error) {
+          throw error;
+        }
+        const all = params.filter === "completed" ? done : open;
+        const start = Number(params.cursor ?? 0);
+        const end = start + Number(params.limit);
+        return {
+          saved_items: all.slice(start, end),
+          counts: { uncompleted_count: 120, completed_count: 3, total_count: 123 },
+          response_metadata: { next_cursor: end < all.length ? String(end) : "" },
+        };
+      },
+    } as unknown as SlackApiClient;
+    return { client, listCalls };
+  }
+
+  const slackError = (code: string) => Object.assign(new Error(code), { data: { error: code } });
+
+  test("asks Slack for completed items", async () => {
+    const fake = fakeSlack();
+    const result = await fetchLaterItems(fake.client, { state: "completed" });
+    expect(result.items).toHaveLength(3);
+    expect(fake.listCalls).toEqual([{ limit: 50, cursor: undefined, filter: "completed" }]);
+  });
+
+  test("sends the filter with a cursor", async () => {
+    const fake = fakeSlack();
+    const result = await fetchLaterItems(fake.client, { state: "completed", cursor: "2" });
+    expect(result.items).toHaveLength(1);
+    expect(fake.listCalls).toEqual([{ limit: 50, cursor: "2", filter: "completed" }]);
+  });
+
+  test("leaves the other requests as they were", async () => {
+    for (const options of [
+      {},
+      { state: "archived" },
+      { state: "all" },
+      { state: "completed", countsOnly: true },
+    ] as const) {
+      const fake = fakeSlack();
+      await fetchLaterItems(fake.client, options);
+      expect(fake.listCalls[0]).not.toHaveProperty("filter");
+    }
+  });
+
+  test("asks the plain way when Slack refuses the filter", async () => {
+    const fake = fakeSlack((params) =>
+      params.filter ? slackError("invalid_arguments") : undefined,
+    );
+    const result = await fetchLaterItems(fake.client, { state: "completed" });
+    expect(result.items).toHaveLength(0);
+    expect(fake.listCalls.map((c) => c.filter)).toEqual([
+      "completed",
+      undefined,
+      undefined,
+      undefined,
+    ]);
+  });
+
+  test("does not ask again after a timeout or rate limit", async () => {
+    for (const error of [new Error("timed out"), slackError("ratelimited")]) {
+      const fake = fakeSlack(() => error);
+      await expect(fetchLaterItems(fake.client, { state: "completed" })).rejects.toThrow();
+      expect(fake.listCalls).toHaveLength(1);
+    }
+  });
+});
