@@ -117,7 +117,7 @@ function decompressBlock(blockData: Buffer, compressionType: number): Buffer {
  * Parse entries from a data block.
  * LevelDB uses prefix compression within blocks.
  */
-function parseDataBlock(block: Buffer): LevelDBEntry[] {
+function parseDataBlock(block: Buffer, want?: Buffer): LevelDBEntry[] {
   const entries: LevelDBEntry[] = [];
 
   if (block.length < 4) {
@@ -159,7 +159,10 @@ function parseDataBlock(block: Buffer): LevelDBEntry[] {
 
       // Filter out deletion markers (keys starting with certain internal prefixes)
       // In LevelDB, user keys don't have the sequence number suffix for our read-only case
-      entries.push({ key: Buffer.from(key), value: Buffer.from(value) });
+      // Filter before copying, so values nobody asked for never accumulate.
+      if (!want || key.includes(want)) {
+        entries.push({ key: Buffer.from(key), value: Buffer.from(value) });
+      }
       prevKey = key;
     } catch {
       break;
@@ -172,7 +175,7 @@ function parseDataBlock(block: Buffer): LevelDBEntry[] {
 /**
  * Parse an SSTable (.ldb or .sst) file and extract all key-value pairs.
  */
-async function parseSSTable(filePath: string): Promise<LevelDBEntry[]> {
+async function parseSSTable(filePath: string, want?: Buffer): Promise<LevelDBEntry[]> {
   const entries: LevelDBEntry[] = [];
 
   let data: Buffer;
@@ -235,7 +238,7 @@ async function parseSSTable(filePath: string): Promise<LevelDBEntry[]> {
         const blockData = blockRaw.subarray(0, -5);
         const block = decompressBlock(blockData, compressionType);
 
-        const blockEntries = parseDataBlock(block);
+        const blockEntries = parseDataBlock(block, want);
         entries.push(...blockEntries);
       } catch {
         // Skip malformed blocks
@@ -367,7 +370,7 @@ function parseLogBatch(batch: Buffer, entries: LevelDBEntry[]): void {
  * Read all key-value pairs from a Chromium LevelDB directory.
  * Scans both SSTable (.ldb) files and log (.log) files.
  */
-export async function readChromiumLevelDB(dir: string): Promise<LevelDBEntry[]> {
+export async function readChromiumLevelDB(dir: string, want?: Buffer): Promise<LevelDBEntry[]> {
   const entries: LevelDBEntry[] = [];
 
   let files: string[];
@@ -380,7 +383,7 @@ export async function readChromiumLevelDB(dir: string): Promise<LevelDBEntry[]> 
   // Parse all .ldb and .sst files
   const sstFiles = files.filter((f) => f.endsWith(".ldb") || f.endsWith(".sst"));
   for (const file of sstFiles) {
-    const fileEntries = await parseSSTable(join(dir, file));
+    const fileEntries = await parseSSTable(join(dir, file), want);
     // Not push(...fileEntries): a spread of ~1M entries throws RangeError.
     for (const entry of fileEntries) {
       entries.push(entry);
@@ -393,7 +396,9 @@ export async function readChromiumLevelDB(dir: string): Promise<LevelDBEntry[]> 
     const fileEntries = await parseLogFile(join(dir, file));
     // Not push(...fileEntries): a spread of ~1M entries throws RangeError.
     for (const entry of fileEntries) {
-      entries.push(entry);
+      if (!want || entry.key.includes(want)) {
+        entries.push(entry);
+      }
     }
   }
 
@@ -404,6 +409,5 @@ export async function readChromiumLevelDB(dir: string): Promise<LevelDBEntry[]> 
  * Find all entries containing a substring in their key.
  */
 export async function findKeysContaining(dir: string, substring: Buffer): Promise<LevelDBEntry[]> {
-  const allEntries = await readChromiumLevelDB(dir);
-  return allEntries.filter((entry) => entry.key.includes(substring));
+  return readChromiumLevelDB(dir, substring);
 }

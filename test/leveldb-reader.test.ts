@@ -366,6 +366,9 @@ describe("leveldb-reader", () => {
           blocks.filter((b) => !b.corrupt).map((b) => [b.key, b.value]),
         );
         expect(instances).toBe(0);
+        // The filter applies to data blocks only: the index key "d" does not contain "a".
+        const found = await findKeysContaining(dir, Buffer.from("a"));
+        expect(found.map((e) => e.key.toString())).toEqual(["a"]);
       } finally {
         WebAssembly.Instance = Instance;
       }
