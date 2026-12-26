@@ -178,6 +178,8 @@ export async function searchMessagesInChannelsFallback(
   channelLoop: for (const channelId of channelIds) {
     let cursor: string | undefined;
     const seenCursors = new Set<string>();
+    // Pages are newest-first, so --before must not download all newer history. The date checks below still decide.
+    let latest = beforeSec === null ? undefined : `${beforeSec + 1}.000000`;
     for (;;) {
       let resp: Record<string, unknown>;
       try {
@@ -185,8 +187,13 @@ export async function searchMessagesInChannelsFallback(
           channel: channelId,
           limit: 200,
           cursor,
+          latest,
         });
       } catch (error) {
+        if (latest && String(error).includes("invalid_ts_latest")) {
+          latest = undefined;
+          continue;
+        }
         if (!fetchedAnyPage || !isSlackRateLimitError(error)) {
           throw error;
         }
