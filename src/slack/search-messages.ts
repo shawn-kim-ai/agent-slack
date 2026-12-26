@@ -1,3 +1,4 @@
+import { mapLimit } from "../lib/map-limit.ts";
 import type { SlackApiClient, SlackAuth } from "./client.ts";
 import type { CompactSlackMessage, SlackFileSummary, SlackMessageSummary } from "./messages.ts";
 import { fetchMessage, toCompactMessage } from "./messages.ts";
@@ -15,6 +16,9 @@ import { asArray, getNumber, getString, isRecord } from "../lib/object-type-guar
 import { slackMrkdwnToMarkdown } from "./mrkdwn.ts";
 import { collectReferencedUserIds, resolveUsersById, toReferencedUsers } from "./user-cache.ts";
 import type { CompactSlackUser } from "./users.ts";
+
+// Up to this many matches are fetched 5 at a time. The rest go one by one, to not outrun a quota.
+const OVERLAPPED_MATCHES = 40;
 
 export type ContentType = "any" | "text" | "image" | "snippet" | "file";
 export type SearchMessageResult = {
@@ -81,34 +85,109 @@ export async function searchMessagesViaSearchApi(
   const resolvedMessages: SlackMessageSummary[] = [];
   const out: SearchCompactMessage[] = [];
 
-  for (const ref of messageRefs) {
-    let full = input.fast ? summaryFromMatch(ref.channel_id, ref.match) : null;
-    if (full?.files) {
-      full.files = await enrichFiles(client, full.files, input);
+  const hydrate = async (ref: (typeof messageRefs)[number], api: SlackApiClient) => {
+    const match = input.fast ? summaryFromMatch(ref.channel_id, ref.match) : null;
+    if (match) {
+      if (match.files) {
+        match.files = await enrichFiles(api, match.files, input);
+      }
+      return match;
     }
-    try {
-      const parsed =
-        ref.permalink && typeof ref.permalink === "string"
-          ? (() => {
-              try {
-                return parseSlackMessageUrl(ref.permalink);
-              } catch {
-                return null;
-              }
-            })()
-          : null;
+    const parsed =
+      ref.permalink && typeof ref.permalink === "string"
+        ? (() => {
+            try {
+              return parseSlackMessageUrl(ref.permalink);
+            } catch {
+              return null;
+            }
+          })()
+        : null;
 
-      full ??= await fetchMessage(client, {
-        ref: {
-          workspace_url: parsed?.workspace_url ?? input.workspace_url ?? "",
-          channel_id: ref.channel_id,
-          message_ts: ref.message_ts,
-          thread_ts_hint: parsed?.thread_ts_hint,
-          raw: parsed?.raw ?? ref.permalink ?? `${ref.channel_id}:${ref.message_ts}`,
-        },
-        download: input.download,
-      });
-    } catch {
+    return fetchMessage(api, {
+      download: input.download,
+      ref: {
+        workspace_url: parsed?.workspace_url ?? input.workspace_url ?? "",
+        channel_id: ref.channel_id,
+        message_ts: ref.message_ts,
+        thread_ts_hint: parsed?.thread_ts_hint,
+        raw: parsed?.raw ?? ref.permalink ?? `${ref.channel_id}:${ref.message_ts}`,
+      },
+    });
+  };
+  // Overlapped fetches first. Whatever a rate limit rejects is left to the loop below, which works
+  // one message at a time, downloads in between.
+  let skipped = 0;
+  let firstError: unknown;
+  let limited = false;
+  let callMs = 0;
+  const started = Date.now();
+  const first = await mapLimit(messageRefs.slice(0, OVERLAPPED_MATCHES), 5, async (ref) => {
+    if (limited) {
+      return undefined;
+    }
+    let rejected = false;
+    let infoRejected = false;
+    let ms = 0;
+    const timed = async (method: string, params: Record<string, unknown>) => {
+      const sent = Date.now();
+      try {
+        return await client.api(method, params);
+      } catch (error) {
+        if (isSlackRateLimitError(error)) {
+          infoRejected ||= method === "files.info";
+          rejected ||= method !== "files.info";
+        }
+        throw error;
+      } finally {
+        ms += Date.now() - sent;
+      }
+    };
+    const full = await hydrate(ref, { api: timed } as unknown as SlackApiClient).catch(
+      (error: unknown) => {
+        if (!rejected) {
+          skipped++;
+          firstError ??= error;
+        }
+        return null;
+      },
+    );
+    // A rejected files.info only matters if it left a file without its download URL.
+    if (rejected || (infoRejected && full?.files?.some((f) => !f.url_private_download))) {
+      limited = true;
+      return undefined;
+    }
+    callMs += ms;
+    return full;
+  });
+  // A quota refills with time: after a rejection, first wait out the time that overlapping saved.
+  let savedMs = callMs - (Date.now() - started);
+  const catchUp = async () => {
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, savedMs)));
+    savedMs = 0;
+  };
+
+  for (const [i, ref] of messageRefs.entries()) {
+    let full = first[i];
+    if (full === undefined) {
+      if (limited) {
+        await catchUp();
+      }
+      full = await hydrate(ref, client)
+        .catch(async (error: unknown) => {
+          if (!isSlackRateLimitError(error) || savedMs <= 0) {
+            throw error;
+          }
+          await catchUp();
+          return hydrate(ref, client);
+        })
+        .catch((error: unknown) => {
+          skipped++;
+          firstError ??= error;
+          return null;
+        });
+    }
+    if (!full) {
       continue;
     }
 
@@ -133,6 +212,13 @@ export async function searchMessagesViaSearchApi(
     if (out.length >= input.limit) {
       break;
     }
+  }
+
+  if (skipped > 0) {
+    const detail = firstError instanceof Error ? firstError.message : String(firstError);
+    console.warn(
+      `Warning: skipped ${skipped} of ${messageRefs.length} messages that could not be fetched; results may be incomplete: ${detail}`,
+    );
   }
 
   const referencedUserIds = collectReferencedUserIds(resolvedMessages, {
