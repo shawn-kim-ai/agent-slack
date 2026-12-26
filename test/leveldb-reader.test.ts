@@ -1,7 +1,13 @@
 import { describe, expect, test, beforeAll, afterAll } from "bun:test";
-import { readChromiumLevelDB, findKeysContaining } from "../src/lib/leveldb-reader.ts";
+import {
+  readChromiumLevelDB,
+  findKeysContaining,
+  uncompressSnappy,
+} from "../src/lib/leveldb-reader.ts";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { snappyCompressor, snappyUncompress } from "hysnappy";
+import type * as Reader from "../src/lib/leveldb-reader.ts";
 import { tmpdir } from "node:os";
 
 const TEST_DIR = join(tmpdir(), `leveldb-test-${Date.now()}`);
@@ -140,6 +146,47 @@ async function createTestLogFile({ dir, filename, entries }: TestFileOpts) {
 
   const logFile = Buffer.concat([header, batchData]);
   await writeFile(join(dir, filename), logFile);
+}
+
+// SSTable with one snappy data block per entry.
+async function createSnappySSTable(dir: string, blocks: TestEntry[]) {
+  const compress = snappyCompressor();
+  const parts: Buffer[] = [];
+  let offset = 0;
+  const emit = (data: Buffer, type: number) => {
+    const handle = Buffer.concat([encodeVarint(offset), encodeVarint(data.length)]);
+    parts.push(data, Buffer.from([type, 0, 0, 0, 0]));
+    offset += data.length + 5;
+    return handle;
+  };
+  const block = (key: Buffer, value: Buffer) =>
+    Buffer.concat([
+      encodeVarint(0),
+      encodeVarint(key.length),
+      encodeVarint(value.length),
+      key,
+      value,
+      Buffer.from([0, 0, 0, 0, 1, 0, 0, 0]),
+    ]);
+
+  const index = blocks.map(({ key, value }) => {
+    const data = Buffer.from(compress(block(Buffer.from(key), Buffer.from(value))));
+    const handle = emit(data, 1);
+    return block(Buffer.from(key), handle).subarray(0, -8);
+  });
+  const indexHandle = emit(Buffer.concat([...index, Buffer.from([0, 0, 0, 0, 1, 0, 0, 0])]), 0);
+  const footer = Buffer.alloc(48);
+  Buffer.concat([indexHandle, indexHandle]).copy(footer);
+  Buffer.from([0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xdb]).copy(footer, 40);
+  await writeFile(join(dir, "000001.ldb"), Buffer.concat([...parts, footer]));
+}
+
+// Log record: [crc32: 4][length: 2][type: 1][data]
+function logRecord(type: number, data: Buffer): Buffer {
+  const header = Buffer.alloc(7);
+  header.writeUInt16LE(data.length, 4);
+  header[6] = type;
+  return Buffer.concat([header, data]);
 }
 
 function encodeVarint(value: number): Buffer {
@@ -294,6 +341,108 @@ describe("leveldb-reader", () => {
 
       const matches = await findKeysContaining(noMatchDir, Buffer.from("nonexistent"));
       expect(matches.length).toBe(0);
+    });
+  });
+
+  describe("snappy blocks", () => {
+    // Counts the WASM instances created while `work` runs.
+    async function countInstances(work: () => Promise<unknown>): Promise<number> {
+      const { Instance } = WebAssembly;
+      let instances = 0;
+      WebAssembly.Instance = new Proxy(Instance, {
+        construct(target, args: ConstructorParameters<typeof Instance>) {
+          instances++;
+          return new target(...args);
+        },
+      });
+      try {
+        await work();
+        return instances;
+      } finally {
+        WebAssembly.Instance = Instance;
+      }
+    }
+
+    test("creates no WASM instance until a block needs one, then reuses it", async () => {
+      const dir = join(TEST_DIR, "snappy");
+      await mkdir(dir, { recursive: true });
+      const blocks = ["a", "b", "c", "d"].map((key) => ({ key, value: key.repeat(100) }));
+      await createSnappySSTable(dir, blocks);
+
+      // A query string loads a separate copy of the module, so its shared instance is unset.
+      const specifier = "../src/lib/leveldb-reader.ts?fresh";
+      let reader: typeof Reader | undefined;
+      expect(await countInstances(async () => (reader = await import(specifier)))).toBe(0);
+      expect(await countInstances(() => reader!.readChromiumLevelDB(dir))).toBe(1);
+      // The index key "d" does not contain "a": the filter applies to data blocks only.
+      const found = await reader!.findKeysContaining(dir, Buffer.from("a"));
+      expect(found.map((e) => e.key.toString())).toEqual(["a"]);
+    });
+
+    test("retries on a fresh instance when the shared one fails", async () => {
+      const dir = join(TEST_DIR, "snappy-retry");
+      await mkdir(dir, { recursive: true });
+      // Larger than any earlier block, so the shared instance has to grow its memory.
+      const value = "v".repeat(2_000_000);
+      await createSnappySSTable(dir, [{ key: "big", value }]);
+
+      const { grow } = WebAssembly.Memory.prototype;
+      let refused = 0;
+      WebAssembly.Memory.prototype.grow = function (pages: number) {
+        if (refused++ === 0) {
+          throw new RangeError("refused");
+        }
+        return grow.call(this, pages);
+      };
+      try {
+        const entries = await readChromiumLevelDB(dir);
+        expect(entries.map((e) => e.value.length)).toEqual([value.length]);
+        expect(refused).toBe(2);
+      } finally {
+        WebAssembly.Memory.prototype.grow = grow;
+      }
+    });
+
+    test("matches a fresh decompressor on mutated blocks", () => {
+      let seed = 1;
+      const random = (max: number) => (seed = (seed * 48_271) % 2_147_483_647) % max;
+      const source = Buffer.from(Array.from({ length: 3000 }, () => 65 + random(4)));
+      const good = Buffer.from(snappyCompressor()(source));
+      const outcome = (uncompress: typeof uncompressSnappy, input: Buffer) => {
+        try {
+          return Buffer.from(uncompress(input, source.length)).toString("base64");
+        } catch (error) {
+          return String(error);
+        }
+      };
+
+      for (let round = 0; round < 300; round++) {
+        const mutated = Buffer.from(good);
+        for (let edits = random(4); edits >= 0; edits--) {
+          mutated[2 + random(mutated.length - 2)] = random(256);
+        }
+        // Leave other data in the shared memory first: stale bytes must never show up.
+        uncompressSnappy(good, source.length);
+        expect(outcome(uncompressSnappy, mutated)).toBe(outcome(snappyUncompress, mutated));
+      }
+    });
+  });
+
+  describe("large logs", () => {
+    test("reads more entries than a spread argument list can hold", async () => {
+      const dir = join(TEST_DIR, "many-entries");
+      await mkdir(dir, { recursive: true });
+      // One FULL record per 32KB block, each with 10916 empty puts.
+      const perBlock = 10916;
+      const batch = Buffer.alloc(12 + perBlock * 3);
+      for (let i = 12; i < batch.length; i += 3) {
+        batch[i] = 1;
+      }
+      const block = Buffer.alloc(32768);
+      logRecord(1, batch).copy(block);
+      await writeFile(join(dir, "000001.log"), Buffer.concat(Array(80).fill(block)));
+
+      expect((await readChromiumLevelDB(dir)).length).toBe(80 * perBlock);
     });
   });
 
