@@ -1,8 +1,11 @@
-import TurndownService from "turndown";
-import { gfm } from "turndown-plugin-gfm";
+import type TurndownService from "turndown";
+import type * as TurndownGfm from "turndown-plugin-gfm";
 
 export function htmlToMarkdown(html: string): string {
-  const service = new TurndownService({
+  // require() keeps this synchronous while loading only when HTML is converted.
+  const Turndown = require("turndown") as typeof TurndownService;
+  const { gfm } = require("turndown-plugin-gfm") as typeof TurndownGfm;
+  const service = new Turndown({
     headingStyle: "atx",
     codeBlockStyle: "fenced",
     bulletListMarker: "-",
