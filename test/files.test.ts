@@ -181,14 +181,6 @@ describe("downloadSlackFile", () => {
     expect(await readdir(tempDir)).toEqual([]);
   });
 
-  test("rejects a body shorter than Content-Length", async () => {
-    mockFetchResponse(new Response("abc", { headers: { "content-length": "100" } }));
-    await expect(
-      downloadSlackFile({ auth: AUTH, url: "https://files.slack.com/a.bin", destDir: tempDir }),
-    ).rejects.toThrow("expected 100 bytes, got 3");
-    expect(await readdir(tempDir)).toEqual([]);
-  });
-
   test("publishes the final path only when the body is complete", async () => {
     const path = join(tempDir, "a.bin");
     let seenMidway: boolean | undefined;

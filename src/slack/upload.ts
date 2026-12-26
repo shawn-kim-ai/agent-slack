@@ -1,21 +1,9 @@
-import { open, readFile, stat, realpath } from "node:fs/promises";
-import { openAsBlob } from "node:fs";
+import { readFile, stat, realpath } from "node:fs/promises";
 import { basename } from "node:path";
 import type { SlackApiClient } from "./client.ts";
 import { asArray, getString, isRecord } from "../lib/object-type-guards.ts";
 
 const MAX_FILE_SIZE = 100 * 1024 * 1024; // 100 MB — Slack's upload limit
-// Small files are snapshotted: Node fails a file-backed Blob if the file changes mid-upload.
-const SNAPSHOT_LIMIT = 10 * 1024 * 1024;
-
-async function readUploadBody(path: string, size: number): Promise<Buffer | Blob> {
-  if (size <= SNAPSHOT_LIMIT) {
-    return readFile(path);
-  }
-  // openAsBlob reads lazily; open once so an unreadable file fails before Slack is called.
-  await (await open(path, "r")).close();
-  return openAsBlob(path);
-}
 
 /**
  * Stage a local file for Slack's two-step upload: validate the path/size,
@@ -39,13 +27,12 @@ async function stageFileUpload(input: {
     );
   }
 
-  const body = await readUploadBody(resolvedPath, fileStats.size);
-  const length = body instanceof Blob ? body.size : body.length;
+  const bytes = await readFile(resolvedPath);
   const filename = basename(resolvedPath);
 
   const uploadInitResp = await input.client.api("files.getUploadURLExternal", {
     filename,
-    length,
+    length: bytes.length,
   });
 
   if (isRecord(uploadInitResp) && uploadInitResp.ok === false) {
@@ -63,9 +50,9 @@ async function stageFileUpload(input: {
     method: "POST",
     headers: {
       "Content-Type": "application/octet-stream",
-      "Content-Length": String(length),
+      "Content-Length": String(bytes.length),
     },
-    body,
+    body: bytes,
   });
   if (!uploadResp.ok) {
     const body = await uploadResp.text().catch(() => "");

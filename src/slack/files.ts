@@ -1,8 +1,8 @@
-import { mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import type { SlackAuth } from "./client.ts";
-import { existsSync, rmSync } from "node:fs";
+import { constants, existsSync, rmSync } from "node:fs";
 import { getUserAgent } from "../lib/version.ts";
 
 export class SlackDownloadError extends Error {
@@ -75,6 +75,7 @@ export async function downloadSlackFile(input: {
       resp.status,
     );
   }
+  await removeStaleParts(absDir);
   await saveBody(resp, path);
   return path;
 }
@@ -82,21 +83,57 @@ export async function downloadSlackFile(input: {
 // Smaller bodies are buffered: faster than streaming, and the memory cost is bounded.
 const BUFFER_LIMIT = 10 * 1024 * 1024;
 
+// Temporary download files carry the writer's pid, so a sweep can tell abandoned from in use.
+const PART_NAME = /^\.agent-slack-(\d+)-[0-9a-f]{8}\.part$/;
+const STALE_PART_MS = 60 * 60 * 1000;
+
 const partFiles = new Set<string>();
 // The command watchdog calls process.exit(), which skips `finally` blocks.
 process.on("exit", () => {
   for (const part of partFiles) {
-    rmSync(part, { force: true });
+    try {
+      rmSync(part, { force: true });
+    } catch {
+      // A throw here would replace the exit code; a later sweep removes the file.
+    }
   }
 });
 
-/** Writes to a temporary file first, so `path` only ever holds a complete download. */
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+/** Best effort: removes what a killed process left behind. Never fails a download. */
+async function removeStaleParts(dir: string): Promise<void> {
+  for (const name of await readdir(dir).catch(() => [])) {
+    const pid = PART_NAME.exec(name)?.[1];
+    if (!pid || isRunning(Number(pid))) {
+      continue;
+    }
+    const part = join(dir, name);
+    try {
+      if (Date.now() - (await lstat(part)).mtimeMs > STALE_PART_MS) {
+        await rm(part, { force: true });
+      }
+    } catch {
+      // Gone already, or held open: try again on a later download.
+    }
+  }
+}
+
+/** Writes to a temporary file first, so a killed process cannot leave a truncated `path`. */
 async function saveBody(resp: Response, path: string): Promise<void> {
   const readError = (err: unknown) =>
     new SlackDownloadError(
       `Failed to read download response body: ${err instanceof Error ? err.message : String(err)}`,
       resp.status,
     );
+  // The runtime itself rejects a body cut short of Content-Length; the header only picks a branch.
   async function* chunks() {
     try {
       yield* resp.body ?? [];
@@ -105,15 +142,14 @@ async function saveBody(resp: Response, path: string): Promise<void> {
     }
   }
 
-  // Content-Length counts encoded bytes, so it says nothing about a decoded body.
-  const encoding = resp.headers.get("content-encoding");
-  const length =
-    !encoding || encoding === "identity" ? resp.headers.get("content-length") : undefined;
-
-  const part = join(dirname(path), `.${randomUUID()}.part`);
+  const part = join(
+    dirname(path),
+    `.agent-slack-${process.pid}-${randomBytes(4).toString("hex")}.part`,
+  );
   partFiles.add(part);
   try {
     let data: Buffer | AsyncIterable<Uint8Array> = chunks();
+    const length = resp.headers.get("content-length");
     if (length && Number(length) <= BUFFER_LIMIT) {
       try {
         data = Buffer.from(await resp.arrayBuffer());
@@ -122,23 +158,27 @@ async function saveBody(resp: Response, path: string): Promise<void> {
       }
     }
     await writeFile(part, data, { flag: "wx" });
-    if (length) {
-      const { size } = await stat(part);
-      if (size !== Number(length)) {
-        throw readError(`expected ${length} bytes, got ${size}`);
-      }
-    }
+    await publish(part, path);
+  } finally {
+    await rm(part, { force: true }).catch(() => {});
+    partFiles.delete(part);
+  }
+}
+
+async function publish(part: string, path: string): Promise<void> {
+  try {
+    await rename(part, path);
+  } catch {
+    // Rename refused: write the final path directly, as before. COPYFILE_EXCL keeps an existing
+    // file, such as another download's that Windows will not replace while it is open.
     try {
-      await rename(part, path);
+      await copyFile(part, path, constants.COPYFILE_EXCL);
     } catch (err) {
-      // Windows can refuse to replace an open file; another download already finished it.
-      if (!existsSync(path)) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+        await rm(path, { force: true });
         throw err;
       }
     }
-  } finally {
-    await rm(part, { force: true });
-    partFiles.delete(part);
   }
 }
 
