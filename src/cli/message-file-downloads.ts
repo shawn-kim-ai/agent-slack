@@ -66,7 +66,7 @@ async function downloadCanvasAsMarkdown(input: {
     url: input.url,
     destDir: input.destDir,
     preferredName: `${input.fileId}.html`,
-    options: { allowHtml: true },
+    options: { allowHtml: true, stopAtDeadline: true },
   });
   const html = await readFile(htmlPath, "utf8");
   if (looksLikeAuthPage(html)) {

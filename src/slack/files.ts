@@ -18,12 +18,26 @@ export type DownloadResult =
   | { ok: true; path: string }
   | { ok: false; error: string; httpStatus?: number; path?: string };
 
+let deadline: AbortSignal | undefined;
+
+/** Stops message and search downloads after `ms`, so the command can print before its watchdog. */
+export function setDownloadDeadline(ms: number | undefined): void {
+  if (ms === undefined) {
+    deadline = undefined;
+    return;
+  }
+  const controller = new AbortController();
+  const reason = "stopped before the command timeout (AGENT_SLACK_COMMAND_TIMEOUT_MS)";
+  setTimeout(() => controller.abort(new Error(reason)), ms).unref();
+  deadline = controller.signal;
+}
+
 export async function downloadSlackFile(input: {
   auth: SlackAuth;
   url: string;
   destDir: string;
   preferredName?: string;
-  options?: { allowHtml?: boolean };
+  options?: { allowHtml?: boolean; stopAtDeadline?: boolean };
 }): Promise<string> {
   const { auth, url, destDir, preferredName, options } = input;
   const absDir = resolve(destDir);
@@ -47,7 +61,7 @@ export async function downloadSlackFile(input: {
 
   let resp: Response;
   try {
-    resp = await fetch(url, { headers });
+    resp = await fetch(url, { headers, signal: options?.stopAtDeadline ? deadline : undefined });
   } catch (err) {
     throw new SlackDownloadError(
       `Network error: ${err instanceof Error ? err.message : String(err)}`,
@@ -92,7 +106,8 @@ export async function tryDownloadSlackFile(
   input: Parameters<typeof downloadSlackFile>[0],
 ): Promise<DownloadResult> {
   try {
-    const path = await downloadSlackFile(input);
+    const options = { ...input.options, stopAtDeadline: true };
+    const path = await downloadSlackFile({ ...input, options });
     return { ok: true, path };
   } catch (err) {
     if (err instanceof SlackDownloadError) {
