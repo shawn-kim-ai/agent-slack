@@ -287,8 +287,8 @@ export async function fetchThread(
       ts: input.threadTs,
       limit: 200,
       cursor,
-      oldest: input.oldest,
-      latest: input.latest,
+      oldest: input.oldest || undefined,
+      latest: input.latest || undefined,
       include_all_metadata: input.includeReactions ? true : undefined,
     });
     const messages = asArray(resp.messages);

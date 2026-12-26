@@ -54,7 +54,9 @@ describe("message list thread range", () => {
   test("without bounds, or with non-numeric ones, keeps the whole thread", async () => {
     const all = thread.map((m) => m.ts);
     for (const options of [{}, { oldest: "", latest: "" }, { oldest: "yesterday" }]) {
-      expect((await list("C12345678", { threadTs: ROOT, ...options })).ts).toEqual(all);
+      const result = await list("C12345678", { threadTs: ROOT, ...options });
+      expect(result.ts).toEqual(all);
+      expect(result.params.oldest).toBe(options.oldest || undefined);
     }
   });
 });
