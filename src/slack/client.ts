@@ -92,6 +92,10 @@ export class SlackApiClient {
     }
   }
 
+  get isBrowserAuth(): boolean {
+    return this.auth.auth_type === "browser";
+  }
+
   /**
    * Call a Slack API method using multipart/form-data encoding.
    * Some internal Slack APIs (e.g. saved.update) require multipart encoding
@@ -185,6 +189,8 @@ export class SlackApiClient {
   async api(
     method: string,
     params: Record<string, unknown> = {},
+    // Browser auth only: WebClient has one timeout for all calls.
+    options?: { maxTimeoutMs: number },
   ): Promise<Record<string, unknown>> {
     if (this.auth.auth_type === "standard") {
       if (!this.web) {
@@ -207,6 +213,7 @@ export class SlackApiClient {
       auth,
       method,
       params,
+      maxTimeoutMs: options?.maxTimeoutMs,
     });
   }
 
@@ -216,6 +223,7 @@ export class SlackApiClient {
     method: string;
     params: Record<string, unknown>;
     attempt?: number;
+    maxTimeoutMs?: number;
   }): Promise<Record<string, unknown>> {
     const attempt = input.attempt ?? 0;
     const workspaceUrl = normalizeSlackWorkspaceUrl(input.workspaceUrl);
@@ -227,7 +235,7 @@ export class SlackApiClient {
       token: input.auth.xoxc_token,
       ...Object.fromEntries(cleanedEntries),
     });
-    const timeoutMs = getSlackApiTimeoutMs();
+    const timeoutMs = Math.min(getSlackApiTimeoutMs(), input.maxTimeoutMs ?? Infinity);
     let response: Response;
     try {
       response = await fetch(url, {
