@@ -70,6 +70,11 @@ registerChannelCommand({ program, ctx });
 registerWorkflowCommand({ program, ctx });
 registerApiCommand({ program, ctx });
 
+// A hook rather than parseAsync, which would change how a failing command is reported.
+const commandDone = new Promise<void>((resolve) => {
+  program.hook("postAction", () => resolve());
+});
+
 program.parse(process.argv);
 if (!process.argv.slice(2).length) {
   program.outputHelp();
@@ -79,5 +84,5 @@ if (!process.argv.slice(2).length) {
 // Skip for the update command itself to avoid duplicate output.
 const [subcommand] = process.argv.slice(2);
 if (subcommand && subcommand !== "update") {
-  backgroundUpdateCheck();
+  backgroundUpdateCheck(commandDone);
 }

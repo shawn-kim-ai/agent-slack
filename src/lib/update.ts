@@ -10,10 +10,14 @@ import { getPackageVersion } from "./version.ts";
 
 const REPO = "stablyai/agent-slack";
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const RETRY_INTERVAL_MS = 60 * 60 * 1000; // after a failed or aborted background check
+// How long a finished command waits for GitHub: enough for a slow link, paid hourly at worst.
+const EXIT_GRACE_MS = 1000;
 
 type UpdateCheckCache = {
   latest_version: string;
   checked_at: number; // epoch ms
+  attempted_at?: number; // epoch ms
 };
 
 type GitHubRelease = {
@@ -45,11 +49,11 @@ export function compareSemver(a: string, b: string): number {
  * Fetch the latest release version from GitHub.
  * Returns null on any network/API error (never throws).
  */
-export async function fetchLatestVersion(): Promise<string | null> {
+export async function fetchLatestVersion(signal?: AbortSignal): Promise<string | null> {
   try {
     const resp = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
       headers: { Accept: "application/vnd.github+json", "User-Agent": "agent-slack-updater" },
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.any([AbortSignal.timeout(5000), ...(signal ? [signal] : [])]),
     });
     if (!resp.ok) {
       return null;
@@ -68,27 +72,42 @@ export async function fetchLatestVersion(): Promise<string | null> {
  * @param force  Skip the cache and always fetch from GitHub.
  * @returns `{ current, latest, updateAvailable }` or null on error.
  */
-export async function checkForUpdate(force = false): Promise<{
+export async function checkForUpdate(
+  force = false,
+  signal?: AbortSignal,
+): Promise<{
   current: string;
   latest: string;
   update_available: boolean;
 } | null> {
   const current = getPackageVersion();
+  const toResult = (latest: string) => ({
+    current,
+    latest,
+    update_available: compareSemver(latest, current) > 0,
+  });
 
-  if (!force) {
-    const cached = await readJsonFile<UpdateCheckCache>(getCachePath());
-    if (cached && Date.now() - cached.checked_at < CHECK_INTERVAL_MS) {
-      return {
-        current,
-        latest: cached.latest_version,
-        update_available: compareSemver(cached.latest_version, current) > 0,
-      };
-    }
+  const cached = force ? null : await readJsonFile<UpdateCheckCache>(getCachePath());
+  if (
+    cached &&
+    (Date.now() - cached.checked_at < CHECK_INTERVAL_MS ||
+      Date.now() - (cached.attempted_at ?? 0) < RETRY_INTERVAL_MS)
+  ) {
+    return toResult(cached.latest_version);
   }
 
-  const latest = await fetchLatestVersion();
+  // Recorded before the fetch, so that an abort or a kill still counts as an attempt.
+  if (!force) {
+    await writeJsonFile(getCachePath(), {
+      latest_version: cached?.latest_version ?? current,
+      checked_at: cached?.checked_at ?? 0,
+      attempted_at: Date.now(),
+    } satisfies UpdateCheckCache).catch(() => {});
+  }
+
+  const latest = await fetchLatestVersion(signal);
   if (!latest) {
-    return null;
+    return cached ? toResult(cached.latest_version) : null;
   }
 
   // Persist cache (best-effort, never throw)
@@ -101,11 +120,7 @@ export async function checkForUpdate(force = false): Promise<{
     // ignore
   }
 
-  return {
-    current,
-    latest,
-    update_available: compareSemver(latest, current) > 0,
-  };
+  return toResult(latest);
 }
 
 export type InstallMethod = "binary" | "npm" | "bun";
@@ -363,13 +378,18 @@ export async function performUpdate(
  * Background update check. Writes a notice to stderr if an update is available.
  * Swallows all errors silently. Respects the 24-hour throttle.
  * Disable with AGENT_SLACK_NO_UPDATE_CHECK=1.
+ *
+ * @param commandDone  Resolves when the command is done; the check is then aborted
+ *                     after a short grace.
  */
-export async function backgroundUpdateCheck(): Promise<void> {
+export async function backgroundUpdateCheck(commandDone: Promise<void>): Promise<void> {
   if (process.env.AGENT_SLACK_NO_UPDATE_CHECK === "1") {
     return;
   }
   try {
-    const result = await checkForUpdate();
+    const abort = new AbortController();
+    void commandDone.then(() => setTimeout(() => abort.abort(), EXIT_GRACE_MS).unref());
+    const result = await checkForUpdate(false, abort.signal);
     if (result?.update_available) {
       const cmd = getUpdateCommand();
       process.stderr.write(
