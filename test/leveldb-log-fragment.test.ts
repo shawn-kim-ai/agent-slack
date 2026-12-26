@@ -14,7 +14,7 @@ function logRecord(type: number, data: Buffer): Buffer {
 
 const sized = (text: string) => {
   const bytes: number[] = [];
-  let length = text.length;
+  let { length } = text;
   for (; length > 0x7f; length >>>= 7) {
     bytes.push((length & 0x7f) | 0x80);
   }
