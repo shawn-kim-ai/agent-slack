@@ -2,6 +2,7 @@ import type { SlackApiClient, SlackAuth } from "./client.ts";
 import type { CompactSlackMessage, SlackFileSummary, SlackMessageSummary } from "./messages.ts";
 import { fetchMessage, toCompactMessage } from "./messages.ts";
 import { resolveChannelId } from "./channels.ts";
+import { enrichFiles } from "./message-api-parsing.ts";
 import { ensureDownloadsDir } from "../lib/tmp-paths.ts";
 import { tryDownloadSlackFile, writeDownloadErrorFile } from "./files.ts";
 import type { ListedFile } from "./message-compact.ts";
@@ -31,6 +32,7 @@ export async function searchMessagesViaSearchApi(
     contentType: ContentType;
     download: boolean;
     rawMatches: Record<string, unknown>[];
+    fast?: boolean;
     resolveUsers?: boolean;
     refreshUsers?: boolean;
   },
@@ -44,6 +46,7 @@ export async function searchMessagesViaSearchApi(
     channel_id: string;
     message_ts: string;
     permalink?: string;
+    match: Record<string, unknown>;
   }[] = [];
   for (const m of matches) {
     const ts = getString(m.ts)?.trim() ?? "";
@@ -64,6 +67,7 @@ export async function searchMessagesViaSearchApi(
       channel_id: channelId,
       message_ts: ts,
       permalink: getString(m.permalink),
+      match: m,
     });
     if (messageRefs.length >= input.limit) {
       break;
@@ -77,7 +81,10 @@ export async function searchMessagesViaSearchApi(
   const out: SearchCompactMessage[] = [];
 
   for (const ref of messageRefs) {
-    let full: SlackMessageSummary | null = null;
+    let full = input.fast ? summaryFromMatch(ref.channel_id, ref.match) : null;
+    if (full?.files) {
+      full.files = await enrichFiles(client, full.files, input);
+    }
     try {
       const parsed =
         ref.permalink && typeof ref.permalink === "string"
@@ -90,7 +97,7 @@ export async function searchMessagesViaSearchApi(
             })()
           : null;
 
-      full = await fetchMessage(client, {
+      full ??= await fetchMessage(client, {
         ref: {
           workspace_url: parsed?.workspace_url ?? input.workspace_url ?? "",
           channel_id: ref.channel_id,
@@ -381,6 +388,22 @@ async function downloadIfShown(input: {
     }
   }
   return true;
+}
+
+// A match may carry another `text` than its message, so use it only when `text` cannot show.
+function summaryFromMatch(
+  channelId: string,
+  match: Record<string, unknown>,
+): SlackMessageSummary | null {
+  const summary = messageSummaryFromApiMessage(channelId, match);
+  const blank = { ...summary, text: "", markdown: "" };
+  const content = renderSlackMessageContent(blank);
+  if (!content || renderSlackMessageContent({ ...blank, text: "\0" }) !== content) {
+    return null;
+  }
+  // referenced_users also reads mentions from `text`.
+  const mentioned = collectReferencedUserIds([summary]).length;
+  return mentioned === collectReferencedUserIds([blank]).length ? summary : null;
 }
 
 function messageSummaryFromApiMessage(
