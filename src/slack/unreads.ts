@@ -266,8 +266,8 @@ async function listMemberships(
 ): Promise<Map<string, Record<string, unknown>>> {
   const found = new Map<string, Record<string, unknown>>();
   const missing = new Set(wanted.map((entry) => entry.id));
-  // Ten or fewer: ask directly. Above that, never more round trips than the history calls take.
-  let pages = wanted.length > 10 ? Math.ceil(wanted.length / MAX_IN_FLIGHT) : 0;
+  // Up to one batch: ask directly. Above that, one page per batch, so no more round trips than history.
+  let pages = wanted.length > MAX_IN_FLIGHT ? Math.ceil(wanted.length / MAX_IN_FLIGHT) : 0;
   let cursor: string | undefined;
   try {
     while (pages-- > 0 && missing.size > 0) {

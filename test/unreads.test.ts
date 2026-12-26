@@ -50,6 +50,14 @@ describe("fetchUnreads", () => {
     expect(stderr).not.toHaveBeenCalled();
   });
 
+  test("does not list memberships for 20 or fewer unread channels", async () => {
+    const slack = mockSlack(20);
+    await fetchUnreads(slack.client);
+
+    expect(slack.calls["users.conversations"]).toBeUndefined();
+    expect(slack.calls["conversations.info"]).toBe(20);
+  });
+
   test("asks conversations.info when users.conversations is refused", async () => {
     const slack = mockSlack(30, { "users.conversations": () => "enterprise_is_restricted" });
     const { channels } = await fetchUnreads(slack.client, { includeMessages: false });
