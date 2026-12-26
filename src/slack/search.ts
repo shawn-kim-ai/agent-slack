@@ -1,7 +1,9 @@
 import type { SlackApiClient, SlackAuth } from "./client.ts";
 import type { CompactSlackMessage } from "./messages.ts";
 import type { CompactSlackUser } from "./users.ts";
-import { buildSlackSearchQuery } from "./search-query.ts";
+import { isChannelId, resolveChannelId } from "./channels.ts";
+import { buildSlackSearchQuery, resolveUserId } from "./search-query.ts";
+import { isUserId } from "./user-id.ts";
 import { searchFilesRaw, searchMessagesRaw } from "./search-raw.ts";
 import { searchFilesInChannelsFallback, searchFilesViaSearchApi } from "./search-files.ts";
 import {
@@ -48,24 +50,40 @@ export async function searchSlack(input: {
     throw new Error("File search requires downloads enabled (so agents get local file paths).");
   }
 
+  let { channels, user } = input.options;
+  // Channel search filters history and never reads this query: without `user` it only checks the dates.
   const slackQuery = await buildSlackSearchQuery(input.client, {
     query: input.options.query,
-    channels: input.options.channels,
-    user: input.options.user,
+    user: channels?.length ? undefined : user,
     after: input.options.after,
     before: input.options.before,
   });
 
+  if (input.options.kind === "all" && channels?.length) {
+    // Resolve once for both searches, which pass IDs through without calls.
+    channels = await Promise.all(
+      channels.map(async (channel) => {
+        const id = await resolveChannelId(input.client, channel);
+        return isChannelId(id) ? id : channel;
+      }),
+    );
+    if (user) {
+      const id = await resolveUserId(input.client, user);
+      // An unknown user stays undefined: both searches then skip the user filter, as before.
+      user = id === undefined || isUserId(id) ? id : user;
+    }
+  }
+
   const out: SearchResult = {};
 
   if (input.options.kind === "messages" || input.options.kind === "all") {
-    if (input.options.channels?.length) {
+    if (channels?.length) {
       const messageResult = await searchMessagesInChannelsFallback(input.client, {
         auth: input.auth,
         workspace_url: input.options.workspace_url,
         query: input.options.query,
-        channels: input.options.channels,
-        user: input.options.user,
+        channels,
+        user,
         after: input.options.after,
         before: input.options.before,
         limit,
@@ -97,12 +115,12 @@ export async function searchSlack(input: {
   }
 
   if (input.options.kind === "files" || input.options.kind === "all") {
-    if (input.options.channels?.length) {
+    if (channels?.length) {
       out.files = await searchFilesInChannelsFallback(input.client, {
         auth: input.auth,
         query: input.options.query,
-        channels: input.options.channels,
-        user: input.options.user,
+        channels,
+        user,
         after: input.options.after,
         before: input.options.before,
         limit,
