@@ -73,7 +73,7 @@ function isAbortOrTimeoutError(error: unknown): boolean {
 export class SlackApiClient {
   private auth: SlackAuth;
   private web?: SlackWebApi.WebClient;
-  private workspaceUrl?: string;
+  readonly workspaceUrl?: string;
 
   constructor(auth: SlackAuth, options?: { workspaceUrl?: string }) {
     this.auth = auth;

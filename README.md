@@ -168,6 +168,8 @@ export SLACK_TOKEN="xoxb-..."
 agent-slack auth test
 ```
 
+To skip repeat scans, `agent-slack` remembers which ID a handle or channel name had, when a workspace URL is known. It checks each entry with Slack before use. The files hold only names and IDs. To clear them, delete `names-cache-*.json` in `~/.agent-slack/` (or `$XDG_RUNTIME_DIR/agent-slack/`).
+
 ## Targets: URL or channel
 
 `message get` / `message list` accept either a Slack message URL or a channel reference:

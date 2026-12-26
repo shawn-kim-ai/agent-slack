@@ -1,5 +1,6 @@
 import type { SlackApiClient } from "./client.ts";
 import { asArray, getString, isRecord } from "../lib/object-type-guards.ts";
+import { isStillNamed, recallNames, rememberNames } from "./name-cache.ts";
 
 const DEFAULT_CONVERSATION_TYPES = "public_channel,private_channel,im,mpim";
 
@@ -75,9 +76,15 @@ export async function resolveChannelId(client: SlackApiClient, input: string): P
     // search may fail (e.g. token lacks search:read scope) — fall through to pagination
   }
 
+  // An earlier run may have paid for the pagination below already.
+  const known = (await recallNames(client, "channels")).get(name);
+  if (known && (await isStillNamed(client, { kind: "channels", id: known.id, name }))) {
+    return known.id;
+  }
+
   // Fallback: paginate conversations.list until we find a match
   let cursor: string | undefined;
-  for (;;) {
+  for (let pages = 1; ; pages++) {
     const resp = await client.api("conversations.list", {
       exclude_archived: true,
       limit: 200,
@@ -87,7 +94,12 @@ export async function resolveChannelId(client: SlackApiClient, input: string): P
     const chans = asArray(resp.channels).filter(isRecord);
     for (const c of chans) {
       if (getString(c.name) === name && getString(c.id)) {
-        return getString(c.id)!;
+        const id = getString(c.id)!;
+        await rememberNames(client, {
+          kind: "channels",
+          changes: new Map([[name, { id, pages }]]),
+        });
+        return id;
       }
     }
 
@@ -99,6 +111,9 @@ export async function resolveChannelId(client: SlackApiClient, input: string): P
     cursor = next;
   }
 
+  if (known) {
+    await rememberNames(client, { kind: "channels", changes: new Map([[name, null]]) });
+  }
   throw new Error(`Could not resolve channel name: #${name}`);
 }
 
