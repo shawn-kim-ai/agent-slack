@@ -182,7 +182,8 @@ export async function searchMessagesInChannelsFallback(
   const afterSec = input.after ? dateToUnixSeconds(input.after, "start") : null;
   const beforeSec = input.before ? dateToUnixSeconds(input.before, "end") : null;
 
-  const candidates: SlackMessageSummary[] = [];
+  const candidates: { summary: SlackMessageSummary; matches: boolean }[] = [];
+  const downloadableIds = new Set<string>();
   let matchCount = 0;
   let fetchedAnyPage = false;
 
@@ -238,13 +239,16 @@ export async function searchMessagesInChannelsFallback(
           continue;
         }
 
-        candidates.push(summary);
-        // Same answer as after downloading: each file with a URL gets an entry, even on failure.
-        const files = input.download ? summary.files?.filter(downloadUrl) : undefined;
-        if (!passesContentTypeFilter({ files }, input.contentType)) {
-          continue;
+        // Same answer as after downloading: a file counts once any message so far had its URL.
+        for (const f of input.download ? (summary.files ?? []) : []) {
+          if (downloadUrl(f)) {
+            downloadableIds.add(f.id);
+          }
         }
-        if (++matchCount >= input.limit) {
+        const files = summary.files?.filter((f) => downloadableIds.has(f.id));
+        const matches = passesContentTypeFilter({ files }, input.contentType);
+        candidates.push({ summary, matches });
+        if (matches && ++matchCount >= input.limit) {
           break channelLoop;
         }
       }
@@ -258,18 +262,21 @@ export async function searchMessagesInChannelsFallback(
   }
 
   const downloadedPaths = input.download
-    ? await downloadFilesForMessages(input.auth, candidates)
+    ? await downloadFilesForMessages(
+        input.auth,
+        candidates.map((c) => c.summary),
+      )
     : {};
   const matchedSummaries: SlackMessageSummary[] = [];
   const results: SearchCompactMessage[] = [];
-  for (const summary of candidates) {
+  for (const { summary, matches } of candidates) {
+    if (!matches) {
+      continue;
+    }
     const compact = toCompactMessage(summary, {
       maxBodyChars: input.maxContentChars,
       downloadedPaths,
     });
-    if (!passesContentTypeFilter(compact, input.contentType)) {
-      continue;
-    }
     matchedSummaries.push(summary);
     results.push(toSearchCompactMessage(compact));
   }

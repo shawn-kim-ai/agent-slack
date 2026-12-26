@@ -110,4 +110,33 @@ describe("search message hydration", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("a file without a URL still counts when an earlier message supplied it", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-slack-search-"));
+    process.env.XDG_RUNTIME_DIR = dir;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response("x", { headers: { "content-type": "text/plain" } })) as unknown as typeof fetch;
+    try {
+      const { client } = fakeClient(() => ({
+        messages: [
+          { ts: "3.0", text: "a", files: [{ id: "F1", url_private: "https://files.test/f" }] },
+          { ts: "2.0", text: "b", files: [{ id: "F1" }] },
+          { ts: "1.0", text: "c" },
+        ],
+      }));
+      const result = await searchMessagesInChannelsFallback(client, {
+        ...base,
+        contentType: "text",
+        download: true,
+        limit: 1,
+        query: "",
+        channels: ["C12345678"],
+      });
+      expect(result.messages.map((m) => m.ts)).toEqual(["1.0"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
