@@ -85,7 +85,11 @@ async function downloadCanvasAsMarkdown(input: {
 export async function downloadMessageFiles(input: {
   auth: SlackAuth;
   messages: SlackMessageSummary[];
+  download?: boolean;
 }): Promise<Record<string, DownloadResult>> {
+  if (input.download === false) {
+    return {};
+  }
   const downloadedPaths: Record<string, DownloadResult> = {};
   const downloadsDir = await ensureDownloadsDir();
 

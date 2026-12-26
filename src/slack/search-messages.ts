@@ -96,6 +96,7 @@ export async function searchMessagesViaSearchApi(
           thread_ts_hint: parsed?.thread_ts_hint,
           raw: parsed?.raw ?? ref.permalink ?? `${ref.channel_id}:${ref.message_ts}`,
         },
+        download: input.download,
       });
     } catch {
       continue;
@@ -113,6 +114,7 @@ export async function searchMessagesViaSearchApi(
     const compact = toCompactMessage(full, {
       maxBodyChars: input.maxContentChars,
       downloadedPaths,
+      download: input.download,
     });
     if (!passesContentTypeFilter(compact, input.contentType)) {
       continue;
@@ -239,6 +241,7 @@ export async function searchMessagesInChannelsFallback(
         const compact = toCompactMessage(summary, {
           maxBodyChars: input.maxContentChars,
           downloadedPaths,
+          download: input.download,
         });
         if (!passesContentTypeFilter(compact, input.contentType)) {
           continue;

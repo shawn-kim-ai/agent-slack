@@ -37,6 +37,7 @@ export function toCompactMessage(
     maxBodyChars?: number;
     includeReactions?: boolean;
     downloadedPaths?: Record<string, DownloadResult>;
+    download?: boolean;
   },
 ): CompactSlackMessage {
   const maxBodyChars = input?.maxBodyChars ?? 8000;
@@ -52,7 +53,10 @@ export function toCompactMessage(
     ?.map((f) => {
       const entry = input?.downloadedPaths?.[f.id];
       if (!entry) {
-        return null;
+        // Without downloads, list the files a download run would have listed.
+        return input?.download === false && (f.url_private_download || f.url_private)
+          ? { name: f.name, mimetype: f.mimetype, mode: f.mode }
+          : null;
       }
       return entry.ok
         ? { name: f.name, mimetype: f.mimetype, mode: f.mode, path: entry.path }
