@@ -184,7 +184,7 @@ describe("user lookup scans", () => {
     const members = directory(400, (i) => i % 100 < 10 && i >= 20);
     const sizes: number[] = [];
     const { client } = fakeSlack(members);
-    const api = (client as { api: (m: string, p: Params) => Promise<unknown> }).api;
+    const { api } = client as { api: (m: string, p: Params) => Promise<unknown> };
     const spy = {
       api: (method: string, params: Params) => {
         if (method === "users.list") {
