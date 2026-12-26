@@ -1,3 +1,4 @@
+import { mapLimit } from "../lib/map-limit.ts";
 import type { SlackApiClient } from "./client.ts";
 import { renderSlackMessageContent } from "./render.ts";
 
@@ -27,6 +28,8 @@ type ClientCountsEntry = {
   latest?: string;
   last_read?: string;
 };
+
+const MAX_IN_FLIGHT = 20;
 
 export async function fetchUnreads(
   client: SlackApiClient,
@@ -64,143 +67,173 @@ export async function fetchUnreads(
 
   const withUnreads = allEntries.filter((c) => c.has_unreads);
 
-  // Resolve channel info and fetch messages in parallel
-  const channelInfos = await Promise.all(
-    withUnreads.map(async (entry) => {
-      // 1. Concurrently fetch channel info & user info (if DM)
-      const channelInfoPromise = (async () => {
-        let name: string | undefined;
-        let { type } = entry;
+  // A rate-limited method will refuse the next call too, so later calls fail without being sent
+  const rateLimited = new Map<string, unknown>();
+  const call = async (method: string, params: Record<string, unknown>) => {
+    if (rateLimited.has(method)) {
+      throw rateLimited.get(method);
+    }
+    try {
+      return await client.api(method, params);
+    } catch (error) {
+      if (/rate.?limit|HTTP 429/i.test(String(error))) {
+        rateLimited.set(method, error);
+      }
+      throw error;
+    }
+  };
+
+  let firstError: unknown;
+  let namesFailed = 0;
+  let messagesFailed = 0;
+
+  const fetchNames = async () => {
+    const listed = await listMemberships(call, withUnreads);
+    return mapLimit(withUnreads, MAX_IN_FLIGHT, async (entry) => {
+      let name: string | undefined;
+      let { type } = entry;
+      try {
+        let ch: Record<string, unknown> | null | undefined = listed.get(entry.id);
+        if (!ch) {
+          const info = await call("conversations.info", { channel: entry.id });
+          ch = isRecord(info.channel) ? info.channel : null;
+        }
+        if (ch) {
+          name = getString(ch.name) ?? getString(ch.name_normalized) ?? undefined;
+          if (ch.is_im) {
+            type = "dm";
+            const userId = getString(ch.user);
+            if (userId && !name) {
+              try {
+                const userInfo = await call("users.info", { user: userId });
+                const u = isRecord(userInfo.user) ? userInfo.user : null;
+                const profile = u && isRecord(u.profile) ? u.profile : null;
+                name =
+                  getString(profile?.display_name) ||
+                  getString(u?.real_name) ||
+                  getString(u?.name) ||
+                  undefined;
+              } catch (error) {
+                firstError ??= error;
+                namesFailed++;
+              }
+            }
+          } else if (ch.is_mpim) {
+            type = "mpim";
+          } else if (ch.is_group || ch.is_private) {
+            type = "channel";
+          } else {
+            type = "channel";
+          }
+        }
+      } catch (error) {
+        firstError ??= error;
+        namesFailed++;
+      }
+      return { name, type };
+    });
+  };
+
+  const fetchHistories = () =>
+    mapLimit(withUnreads, MAX_IN_FLIGHT, async (entry) => {
+      let messages: UnreadMessage[] | undefined;
+      let unreadCount =
+        entry.unread_count_display ?? entry.unread_count ?? (entry.has_unreads ? 1 : 0);
+
+      if (includeMessages && entry.last_read) {
         try {
-          const info = await client.api("conversations.info", {
+          const history = await call("conversations.history", {
             channel: entry.id,
+            oldest: entry.last_read,
+            limit: maxMessages,
+            inclusive: false,
           });
-          const ch = isRecord(info.channel) ? info.channel : null;
-          if (ch) {
-            name = getString(ch.name) ?? getString(ch.name_normalized) ?? undefined;
-            if (ch.is_im) {
-              type = "dm";
-              const userId = getString(ch.user);
-              if (userId && !name) {
-                try {
-                  const userInfo = await client.api("users.info", { user: userId });
-                  const u = isRecord(userInfo.user) ? userInfo.user : null;
-                  const profile = u && isRecord(u.profile) ? u.profile : null;
-                  name =
-                    getString(profile?.display_name) ||
-                    getString(u?.real_name) ||
-                    getString(u?.name) ||
-                    undefined;
-                } catch {
-                  // ignore
-                }
+          let msgs = asArray(history.messages).filter(isRecord);
+          if (skipSystem) {
+            msgs = msgs.filter((m) => {
+              const subtype = getString(m.subtype);
+              if (!subtype) {
+                return true;
               }
-            } else if (ch.is_mpim) {
-              type = "mpim";
-            } else if (ch.is_group || ch.is_private) {
-              type = "channel";
-            } else {
-              type = "channel";
+              const systemSubtypes = [
+                "channel_join",
+                "channel_leave",
+                "channel_topic",
+                "channel_purpose",
+                "channel_name",
+                "channel_archive",
+                "channel_unarchive",
+                "group_join",
+                "group_leave",
+                "group_topic",
+                "group_purpose",
+                "group_name",
+                "group_archive",
+                "group_unarchive",
+              ];
+              return !systemSubtypes.includes(subtype);
+            });
+          }
+
+          // If API didn't provide a count, infer from messages fetched
+          if (entry.unread_count_display === undefined && entry.unread_count === undefined) {
+            unreadCount = msgs.length;
+            if (history.has_more) {
+              unreadCount = Math.max(unreadCount, 2);
             }
           }
-        } catch {
-          // ignore - name will remain undefined
+
+          messages = msgs.map((m) => {
+            const rendered = renderSlackMessageContent(m);
+            const content =
+              maxBodyChars >= 0 && rendered.length > maxBodyChars
+                ? `${rendered.slice(0, maxBodyChars)}\n...`
+                : rendered;
+
+            return {
+              ts: getString(m.ts) ?? "",
+              author:
+                getString(m.user) || getString(m.bot_id)
+                  ? {
+                      user_id: getString(m.user) ?? undefined,
+                      bot_id: getString(m.bot_id) ?? undefined,
+                    }
+                  : undefined,
+              content: content || undefined,
+              thread_ts: getString(m.thread_ts) ?? undefined,
+              reply_count: getNumber(m.reply_count) ?? undefined,
+            };
+          });
+
+          // Sort chronologically (oldest first)
+          messages.sort((a, b) => Number.parseFloat(a.ts) - Number.parseFloat(b.ts));
+        } catch (error) {
+          firstError ??= error;
+          messagesFailed++;
         }
-        return { name, type };
-      })();
+      }
+      return { messages, unreadCount };
+    });
 
-      // 2. Concurrently fetch message history
-      const historyPromise = (async () => {
-        let messages: UnreadMessage[] | undefined;
-        let unreadCount =
-          entry.unread_count_display ?? entry.unread_count ?? (entry.has_unreads ? 1 : 0);
+  const [names, histories] = await Promise.all([fetchNames(), fetchHistories()]);
 
-        if (includeMessages && entry.last_read) {
-          try {
-            const history = await client.api("conversations.history", {
-              channel: entry.id,
-              oldest: entry.last_read,
-              limit: maxMessages,
-              inclusive: false,
-            });
-            let msgs = asArray(history.messages).filter(isRecord);
-            if (skipSystem) {
-              msgs = msgs.filter((m) => {
-                const subtype = getString(m.subtype);
-                if (!subtype) {
-                  return true;
-                }
-                const systemSubtypes = [
-                  "channel_join",
-                  "channel_leave",
-                  "channel_topic",
-                  "channel_purpose",
-                  "channel_name",
-                  "channel_archive",
-                  "channel_unarchive",
-                  "group_join",
-                  "group_leave",
-                  "group_topic",
-                  "group_purpose",
-                  "group_name",
-                  "group_archive",
-                  "group_unarchive",
-                ];
-                return !systemSubtypes.includes(subtype);
-              });
-            }
+  if (namesFailed || messagesFailed) {
+    const reason = firstError instanceof Error ? firstError.message : String(firstError);
+    console.error(
+      `Warning: ${withUnreads.length} unread conversations; could not load ${namesFailed} names and ${messagesFailed} message lists. First error: ${reason}`,
+    );
+  }
 
-            // If API didn't provide a count, infer from messages fetched
-            if (entry.unread_count_display === undefined && entry.unread_count === undefined) {
-              unreadCount = msgs.length;
-              if (history.has_more) {
-                unreadCount = Math.max(unreadCount, 2);
-              }
-            }
-
-            messages = msgs.map((m) => {
-              const rendered = renderSlackMessageContent(m);
-              const content =
-                maxBodyChars >= 0 && rendered.length > maxBodyChars
-                  ? `${rendered.slice(0, maxBodyChars)}\n...`
-                  : rendered;
-
-              return {
-                ts: getString(m.ts) ?? "",
-                author:
-                  getString(m.user) || getString(m.bot_id)
-                    ? {
-                        user_id: getString(m.user) ?? undefined,
-                        bot_id: getString(m.bot_id) ?? undefined,
-                      }
-                    : undefined,
-                content: content || undefined,
-                thread_ts: getString(m.thread_ts) ?? undefined,
-                reply_count: getNumber(m.reply_count) ?? undefined,
-              };
-            });
-
-            // Sort chronologically (oldest first)
-            messages.sort((a, b) => Number.parseFloat(a.ts) - Number.parseFloat(b.ts));
-          } catch {
-            // ignore
-          }
-        }
-        return { messages, unreadCount };
-      })();
-
-      // 3. Await both sets of network requests at the same time
-      const [channelData, historyData] = await Promise.all([channelInfoPromise, historyPromise]);
-
-      return {
+  const channelInfos = withUnreads.map(
+    (entry, i) =>
+      ({
         channel_id: entry.id,
-        channel_name: channelData.name,
-        channel_type: channelData.type,
-        unread_count: historyData.unreadCount,
+        channel_name: names[i]!.name,
+        channel_type: names[i]!.type,
+        unread_count: histories[i]!.unreadCount,
         mention_count: entry.mention_count ?? 0,
-        messages: historyData.messages,
-      } satisfies UnreadChannel;
-    }),
+        messages: histories[i]!.messages,
+      }) satisfies UnreadChannel,
   );
 
   // Sort: mentions first, then by unread count
@@ -221,6 +254,45 @@ export async function fetchUnreads(
     : null;
 
   return { channels: channelInfos, threads: threadInfo };
+}
+
+/**
+ * Channel records from users.conversations (up to 999 per call), keyed by id. Best effort: ids it
+ * does not return, or all of them if it fails (e.g. enterprise_is_restricted), need conversations.info.
+ */
+async function listMemberships(
+  call: (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>,
+  wanted: ClientCountsEntry[],
+): Promise<Map<string, Record<string, unknown>>> {
+  const found = new Map<string, Record<string, unknown>>();
+  const missing = new Set(wanted.map((entry) => entry.id));
+  // Ten or fewer: ask directly. Above that, never more round trips than the history calls take.
+  let pages = wanted.length > 10 ? Math.ceil(wanted.length / MAX_IN_FLIGHT) : 0;
+  let cursor: string | undefined;
+  try {
+    while (pages-- > 0 && missing.size > 0) {
+      const resp = await call("users.conversations", {
+        types: "public_channel,private_channel,im,mpim",
+        limit: 999,
+        cursor,
+      });
+      for (const ch of asArray(resp.channels).filter(isRecord)) {
+        const id = getString(ch.id);
+        if (id && missing.has(id) && (ch.is_im || ch.name || ch.name_normalized)) {
+          found.set(id, ch);
+          missing.delete(id);
+        }
+      }
+      const meta = isRecord(resp.response_metadata) ? resp.response_metadata : null;
+      cursor = getString(meta?.next_cursor);
+      if (!cursor) {
+        break;
+      }
+    }
+  } catch {
+    // conversations.info covers whatever is still missing
+  }
+  return found;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
