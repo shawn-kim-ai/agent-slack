@@ -73,6 +73,11 @@ export async function fetchLaterItems(
     if (filtered.length >= limit || !nextCursor) {
       break;
     }
+    if (foundEveryCountedItem({ counts, items: allRawItems, state: stateFilter })) {
+      // Same output as paging to the end, which leaves no cursor.
+      nextCursor = undefined;
+      break;
+    }
     currentCursor = nextCursor;
   }
 
@@ -100,6 +105,19 @@ export async function fetchLaterItems(
   // Limit results
   filtered = filtered.slice(0, limit);
 
+  const fetchInfo = (channel: string) => client.api("conversations.info", { channel });
+  const sharedInfo = new Map<string, ReturnType<typeof fetchInfo>>();
+  const channelInfo = (channel: string) => {
+    const shared = sharedInfo.get(channel);
+    if (shared) {
+      // A failed shared call must not cost the other items in the channel their own attempt.
+      return shared.catch(() => fetchInfo(channel));
+    }
+    const first = fetchInfo(channel);
+    sharedInfo.set(channel, first);
+    return first;
+  };
+
   // Hydrate items in parallel
   result.items = await Promise.all(
     filtered.map(async (item) => {
@@ -114,9 +132,7 @@ export async function fetchLaterItems(
 
       // Resolve channel name
       try {
-        const info = await client.api("conversations.info", {
-          channel: channelId,
-        });
+        const info = await channelInfo(channelId);
         const ch = isRecord(info.channel) ? info.channel : null;
         if (ch) {
           channelName = getString(ch.name) ?? getString(ch.name_normalized) ?? undefined;
@@ -193,6 +209,47 @@ export async function fetchLaterItems(
   );
 
   return result;
+}
+
+// saved.list is undocumented: stop early only if its counts are complete and agree with what we saw.
+// Never for "all": it also lists messages in states the counts may not cover.
+function foundEveryCountedItem(input: {
+  counts: Record<string, unknown>;
+  items: Record<string, unknown>[];
+  state: "in_progress" | "archived" | "completed" | "all";
+}): boolean {
+  const inProgress = getNumber(input.counts.uncompleted_count);
+  const archived = getNumber(input.counts.archived_count);
+  const completed = getNumber(input.counts.completed_count);
+  const total = getNumber(input.counts.total_count);
+  if (
+    input.state === "all" ||
+    inProgress === undefined ||
+    archived === undefined ||
+    completed === undefined ||
+    total === undefined ||
+    inProgress + archived + completed !== total
+  ) {
+    return false;
+  }
+
+  const counted = { in_progress: inProgress, archived, completed };
+  const found = { in_progress: 0, archived: 0, completed: 0 };
+  for (const item of input.items) {
+    const state = getString(item.state);
+    if (
+      getString(item.item_type) === "message" &&
+      (state === "in_progress" || state === "archived" || state === "completed")
+    ) {
+      found[state] += 1;
+    }
+  }
+  return (
+    found.in_progress <= counted.in_progress &&
+    found.archived <= counted.archived &&
+    found.completed <= counted.completed &&
+    found[input.state] === counted[input.state]
+  );
 }
 
 /**

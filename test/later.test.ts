@@ -8,6 +8,7 @@ import {
   parseReminderDuration,
 } from "../src/slack/later.ts";
 import type { SlackApiClient } from "../src/slack/client.ts";
+import { pruneEmpty } from "../src/lib/compact-json.ts";
 
 function createClient(responses: Record<string, Record<string, unknown>>) {
   const calls: { method: string; params: Record<string, unknown>; multipart?: boolean }[] = [];
@@ -451,5 +452,131 @@ describe("parseReminderDuration", () => {
     expect(() => parseReminderDuration("banana")).toThrow("Invalid duration");
     expect(() => parseReminderDuration("")).toThrow("Invalid duration");
     expect(() => parseReminderDuration("abc123")).toThrow("Invalid duration");
+  });
+});
+
+describe("fetchLaterItems paging", () => {
+  type State = "in_progress" | "archived" | "completed";
+  type Counts = Record<string, unknown> | undefined;
+  const STATES: State[] = ["in_progress", "archived", "completed"];
+
+  function savedItem(i: number, state: State) {
+    const type: string = "message";
+    return { item_id: `C${i % 3}`, item_type: type, ts: `${i}.1`, state, date_created: i };
+  }
+
+  function honestCounts(items: ReturnType<typeof savedItem>[]) {
+    const n = (state: State) => items.filter((item) => item.state === state).length;
+    return {
+      uncompleted_count: n("in_progress"),
+      archived_count: n("archived"),
+      completed_count: n("completed"),
+      total_count: n("in_progress") + n("archived") + n("completed"),
+    };
+  }
+
+  function pagedClient(fake: {
+    items: ReturnType<typeof savedItem>[];
+    counts: Counts;
+    failFirstInfo?: boolean;
+  }) {
+    const { items, counts } = fake;
+    const calls: string[] = [];
+    let failInfo = fake.failFirstInfo;
+    const client = {
+      api: async (method: string, params: Record<string, unknown> = {}) => {
+        calls.push(method);
+        if (method === "saved.list") {
+          const start = Number(params.cursor ?? 0);
+          const end = start + 50;
+          return {
+            saved_items: items.slice(start, end),
+            counts: start === 0 ? counts : undefined,
+            response_metadata: { next_cursor: end < items.length ? String(end) : "" },
+          };
+        }
+        if (method === "conversations.info") {
+          if (failInfo) {
+            failInfo = false;
+            throw new Error("ratelimited");
+          }
+          return { channel: { name: `chan-${params.channel}` } };
+        }
+        return { messages: [{ ts: params.latest, text: "hi" }] };
+      },
+    } as unknown as SlackApiClient;
+    return { client, calls, pages: () => calls.filter((m) => m === "saved.list").length };
+  }
+
+  const open = Array.from({ length: 200 }, (_, i) => savedItem(i, "in_progress"));
+  const withArchived = [savedItem(0, "archived"), savedItem(1, "archived"), ...open.slice(2)];
+
+  test("stops once every item Slack counted has been seen", async () => {
+    for (const items of [open, withArchived]) {
+      const mock = pagedClient({ items, counts: honestCounts(items) });
+      const result = await fetchLaterItems(mock.client, { state: "archived" });
+      expect(mock.pages()).toBe(1);
+      expect(result.next_cursor).toBeUndefined();
+    }
+  });
+
+  test("scans every page when the counts are missing or contradict themselves", async () => {
+    const honest = honestCounts(withArchived);
+    const untrusted: Counts[] = [
+      undefined,
+      {},
+      { ...honest, archived_count: undefined },
+      { ...honest, total_count: undefined },
+      { ...honest, archived_count: "2" },
+      { ...honest, total_count: 999 },
+      // fewer in progress than the first page already holds
+      { ...honest, uncompleted_count: 1, total_count: 3 },
+    ];
+    for (const counts of untrusted) {
+      const mock = pagedClient({ items: withArchived, counts });
+      const result = await fetchLaterItems(mock.client, { state: "archived" });
+      expect(mock.pages()).toBe(4);
+      expect(result.items).toHaveLength(2);
+    }
+  });
+
+  test("returns what a full scan returns, for honest counts over mixed item types", async () => {
+    let seed = 1;
+    const rand = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    for (let run = 0; run < 60; run++) {
+      const rare = STATES[rand(3)]!;
+      const items = Array.from({ length: rand(180) }, (_, i) => ({
+        // "other" stands for a state Slack's counts do not cover.
+        ...savedItem(
+          i,
+          rand(20) === 0 ? rare : rand(15) === 0 ? ("other" as State) : STATES[rand(3)]!,
+        ),
+        item_type: rand(10) === 0 ? "reminder" : "message",
+      }));
+      // Slack may count every item or only messages.
+      const known = items.filter((item) => STATES.includes(item.state));
+      const counted = rand(2) ? known : known.filter((item) => item.item_type === "message");
+      const options = { state: ([...STATES, "all"] as const)[rand(4)], limit: rand(60) };
+
+      const fast = await fetchLaterItems(
+        pagedClient({ items, counts: honestCounts(counted) }).client,
+        options,
+      );
+      const full = await fetchLaterItems(pagedClient({ items, counts: undefined }).client, options);
+
+      // What the CLI prints; counts differ only because the reference run has none.
+      expect(pruneEmpty({ ...fast, counts: 0 })).toEqual(pruneEmpty({ ...full, counts: 0 }));
+    }
+  });
+
+  test("asks for each channel once, and retries per item if that call fails", async () => {
+    const items = Array.from({ length: 9 }, (_, i) => savedItem(i, "in_progress"));
+    const ok = pagedClient({ items, counts: honestCounts(items) });
+    await fetchLaterItems(ok.client);
+    expect(ok.calls.filter((m) => m === "conversations.info")).toHaveLength(3);
+
+    const flaky = pagedClient({ items, counts: honestCounts(items), failFirstInfo: true });
+    const result = await fetchLaterItems(flaky.client);
+    expect(result.items.filter((item) => !item.channel_name)).toHaveLength(1);
   });
 });
