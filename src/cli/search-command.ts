@@ -14,6 +14,7 @@ type SearchCommandOptions = {
   maxContentChars?: string;
   resolveUsers?: boolean;
   refreshUsers?: boolean;
+  download?: boolean;
 };
 
 function addSearchOptions(cmd: Command): Command {
@@ -40,6 +41,10 @@ function addSearchOptions(cmd: Command): Command {
     .option(
       "--refresh-users",
       "Refresh user profile cache before resolving referenced users (implies --resolve-users)",
+    )
+    .option(
+      "--no-download",
+      "Do not download attached files; list them without a local path (search messages only)",
     );
 }
 
@@ -79,7 +84,7 @@ async function runSearch(input: {
           content_type: contentType,
           limit,
           max_content_chars: maxContentChars,
-          download: true,
+          download: input.options.download,
           resolve_users: Boolean(input.options.resolveUsers || input.options.refreshUsers),
           refresh_users: Boolean(input.options.refreshUsers),
         },

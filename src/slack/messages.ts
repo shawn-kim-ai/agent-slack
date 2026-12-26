@@ -38,7 +38,7 @@ export type SlackMessageSummary = {
 
 export async function fetchMessage(
   client: SlackApiClient,
-  input: { ref: SlackMessageRef; includeReactions?: boolean },
+  input: { ref: SlackMessageRef; includeReactions?: boolean; download?: boolean },
 ): Promise<SlackMessageSummary> {
   const history = await client.api("conversations.history", {
     channel: input.ref.channel_id,
@@ -89,7 +89,7 @@ export async function fetchMessage(
   const files = asArray(msg.files)
     .map((f) => toSlackFileSummary(f))
     .filter((f): f is SlackFileSummary => f !== null);
-  const enrichedFiles = files.length > 0 ? await enrichFiles(client, files) : undefined;
+  const enrichedFiles = files.length > 0 ? await enrichFiles(client, files, input) : undefined;
 
   const text = getString(msg.text) ?? "";
   const ts = getString(msg.ts) ?? input.ref.message_ts;
@@ -157,6 +157,7 @@ export async function fetchChannelHistory(
     includeReactions?: boolean;
     withReactions?: string[];
     withoutReactions?: string[];
+    download?: boolean;
   },
 ): Promise<SlackMessageSummary[]> {
   const raw = input.limit ?? 25;
@@ -196,7 +197,7 @@ export async function fetchChannelHistory(
       const files = asArray(m.files)
         .map((f) => toSlackFileSummary(f))
         .filter((f): f is SlackFileSummary => f !== null);
-      const enrichedFiles = files.length > 0 ? await enrichFiles(client, files) : undefined;
+      const enrichedFiles = files.length > 0 ? await enrichFiles(client, files, input) : undefined;
 
       const text = getString(m.text) ?? "";
       out.push({
@@ -266,7 +267,7 @@ export function passesReactionNameFilters(
 
 export async function fetchThread(
   client: SlackApiClient,
-  input: { channelId: string; threadTs: string; includeReactions?: boolean },
+  input: { channelId: string; threadTs: string; includeReactions?: boolean; download?: boolean },
 ): Promise<SlackMessageSummary[]> {
   const out: SlackMessageSummary[] = [];
   let cursor: string | undefined;
@@ -287,7 +288,7 @@ export async function fetchThread(
       const files = asArray(m.files)
         .map((f) => toSlackFileSummary(f))
         .filter((f): f is SlackFileSummary => f !== null);
-      const enrichedFiles = files.length > 0 ? await enrichFiles(client, files) : undefined;
+      const enrichedFiles = files.length > 0 ? await enrichFiles(client, files, input) : undefined;
 
       const text = getString(m.text) ?? "";
       out.push({
