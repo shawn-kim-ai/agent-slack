@@ -7,6 +7,7 @@ import {
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { snappyCompressor, snappyUncompress } from "hysnappy";
+import type * as Reader from "../src/lib/leveldb-reader.ts";
 import { tmpdir } from "node:os";
 
 const TEST_DIR = join(tmpdir(), `leveldb-test-${Date.now()}`);
@@ -370,7 +371,7 @@ describe("leveldb-reader", () => {
 
       // A query string loads a separate copy of the module, so its shared instance is unset.
       const specifier = "../src/lib/leveldb-reader.ts?fresh";
-      let reader: typeof import("../src/lib/leveldb-reader.ts") | undefined;
+      let reader: typeof Reader | undefined;
       expect(await countInstances(async () => (reader = await import(specifier)))).toBe(0);
       expect(await countInstances(() => reader!.readChromiumLevelDB(dir))).toBe(1);
       // The index key "d" does not contain "a": the filter applies to data blocks only.

@@ -8,7 +8,7 @@
 
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { snappyUncompress, snappyUncompressor } from "hysnappy";
+import { snappyUncompressor } from "hysnappy";
 
 // LevelDB magic number (little-endian): 0xdb4775248b80fb57
 const LEVELDB_MAGIC = Buffer.from([0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xdb]);
@@ -95,7 +95,7 @@ function parseBlockHandle(
 }
 
 // Created on first use and reused: one WASM instance per block dominates the read time.
-let sharedUncompress: typeof snappyUncompress | undefined;
+let sharedUncompress: ReturnType<typeof snappyUncompressor> | undefined;
 
 export function uncompressSnappy(block: Buffer, length: number): Uint8Array {
   try {
