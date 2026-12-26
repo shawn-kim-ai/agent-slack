@@ -121,6 +121,31 @@ async function findMessageInThread(
     includeReactions?: boolean;
   },
 ): Promise<Record<string, unknown> | undefined> {
+  const isTarget = (m: unknown): m is Record<string, unknown> =>
+    isRecord(m) && getString(m.ts) === input.targetTs;
+
+  // Ask for just this reply (Slack may add the root); the full scan below stays as the fallback.
+  try {
+    const resp = await client.api("conversations.replies", {
+      channel: input.channelId,
+      ts: input.threadTs,
+      oldest: input.targetTs,
+      latest: input.targetTs,
+      inclusive: true,
+      limit: 5,
+      include_all_metadata: input.includeReactions ? true : undefined,
+    });
+    const found = asArray(resp.messages).find(isTarget);
+    if (found) {
+      return found;
+    }
+  } catch (err) {
+    // Scan only when Slack refused the request; rate limits and network errors surface as before.
+    if (!isRecord(err) || !isRecord(err.data) || err.data.error === "ratelimited") {
+      throw err;
+    }
+  }
+
   let cursor: string | undefined;
   for (;;) {
     const resp = await client.api("conversations.replies", {
@@ -131,9 +156,7 @@ async function findMessageInThread(
       include_all_metadata: input.includeReactions ? true : undefined,
     });
     const messages = asArray(resp.messages);
-    const found = messages.find(
-      (m): m is Record<string, unknown> => isRecord(m) && getString(m.ts) === input.targetTs,
-    );
+    const found = messages.find(isTarget);
     if (found) {
       return found;
     }
