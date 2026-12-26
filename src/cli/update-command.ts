@@ -5,10 +5,15 @@ import {
   getUpdateCommand,
   performPackageManagerUpdate,
   performUpdate,
+  UPDATE_REFRESH_COMMAND,
 } from "../lib/update.ts";
 import { pruneEmpty } from "../lib/compact-json.ts";
 
 export function registerUpdateCommand(input: { program: Command }): void {
+  input.program.command(UPDATE_REFRESH_COMMAND, { hidden: true }).action(async () => {
+    await checkForUpdate();
+  });
+
   input.program
     .command("update")
     .description("Update agent-slack to the latest version")
@@ -18,7 +23,7 @@ export function registerUpdateCommand(input: { program: Command }): void {
       const method = detectInstallMethod();
 
       try {
-        const result = await checkForUpdate(true);
+        const result = await checkForUpdate();
 
         if (!result) {
           console.error("Could not check for updates. Check your network connection.");

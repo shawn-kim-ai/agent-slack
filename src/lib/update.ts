@@ -1,7 +1,7 @@
-import { execSync } from "node:child_process";
+import { execSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
-import { chmod, copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, win32 } from "node:path";
 import { getAppDir } from "./app-dir.ts";
@@ -10,6 +10,8 @@ import { getPackageVersion } from "./version.ts";
 
 const REPO = "stablyai/agent-slack";
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const RETRY_INTERVAL_MS = 60 * 60 * 1000; // after a failed refresh
+export const UPDATE_REFRESH_COMMAND = "update-refresh";
 
 type UpdateCheckCache = {
   latest_version: string;
@@ -62,30 +64,16 @@ export async function fetchLatestVersion(): Promise<string | null> {
 }
 
 /**
- * Check if a newer version is available. Uses a local cache to avoid
- * hitting GitHub more than once per CHECK_INTERVAL_MS.
+ * Fetch the latest release from GitHub and cache it for the background notice.
  *
- * @param force  Skip the cache and always fetch from GitHub.
  * @returns `{ current, latest, updateAvailable }` or null on error.
  */
-export async function checkForUpdate(force = false): Promise<{
+export async function checkForUpdate(): Promise<{
   current: string;
   latest: string;
   update_available: boolean;
 } | null> {
   const current = getPackageVersion();
-
-  if (!force) {
-    const cached = await readJsonFile<UpdateCheckCache>(getCachePath());
-    if (cached && Date.now() - cached.checked_at < CHECK_INTERVAL_MS) {
-      return {
-        current,
-        latest: cached.latest_version,
-        update_available: compareSemver(cached.latest_version, current) > 0,
-      };
-    }
-  }
-
   const latest = await fetchLatestVersion();
   if (!latest) {
     return null;
@@ -360,8 +348,38 @@ export async function performUpdate(
 }
 
 /**
- * Background update check. Writes a notice to stderr if an update is available.
- * Swallows all errors silently. Respects the 24-hour throttle.
+ * Run `update-refresh` in a detached process, so that no command waits for GitHub.
+ * At most one process per RETRY_INTERVAL_MS, however many commands run at once.
+ */
+async function startDetachedRefresh(): Promise<void> {
+  const dir = getAppDir();
+  const prefix = "update-check.claim-";
+  const claim = `${prefix}${Math.floor(Date.now() / RETRY_INTERVAL_MS)}`;
+  await mkdir(dir, { recursive: true });
+  // Exclusive create: one winner. It throws for the others and for an unwritable directory.
+  await writeFile(join(dir, claim), "", { flag: "wx" });
+  for (const name of await readdir(dir)) {
+    if (name.startsWith(prefix) && name !== claim) {
+      await rm(join(dir, name), { force: true });
+    }
+  }
+  // A compiled binary's argv[1] is a path inside itself, not a script to pass on.
+  const script = process.argv[1]!;
+  const runtimeArgs = /^(\/\$bunfs|[a-z]:[\\/]~bun)[\\/]/i.test(script)
+    ? []
+    : [...process.execArgv, script];
+  spawn(process.execPath, [...runtimeArgs, UPDATE_REFRESH_COMMAND], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+  })
+    .on("error", () => {})
+    .unref();
+}
+
+/**
+ * Background update check. Writes a notice to stderr if the cached latest release is
+ * newer, and refreshes a stale cache in a detached process. Swallows all errors silently.
  * Disable with AGENT_SLACK_NO_UPDATE_CHECK=1.
  */
 export async function backgroundUpdateCheck(): Promise<void> {
@@ -369,12 +387,18 @@ export async function backgroundUpdateCheck(): Promise<void> {
     return;
   }
   try {
-    const result = await checkForUpdate();
-    if (result?.update_available) {
+    const current = getPackageVersion();
+    const cached = await readJsonFile<UpdateCheckCache>(getCachePath());
+    const latest = typeof cached?.latest_version === "string" ? cached.latest_version : current;
+    if (compareSemver(latest, current) > 0) {
       const cmd = getUpdateCommand();
       process.stderr.write(
-        `\nUpdate available: ${result.current} → ${result.latest}. Run "${cmd}" to upgrade.\n`,
+        `\nUpdate available: ${current} → ${latest}. Run "${cmd}" to upgrade.\n`,
       );
+    }
+    // A corrupt or missing checked_at counts as stale.
+    if (!(Date.now() - Number(cached?.checked_at) < CHECK_INTERVAL_MS)) {
+      await startDetachedRefresh();
     }
   } catch {
     // never interfere with normal operation
