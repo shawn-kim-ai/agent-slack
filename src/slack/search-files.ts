@@ -2,78 +2,20 @@ import type { SlackApiClient, SlackAuth } from "./client.ts";
 import { ensureDownloadsDir } from "../lib/tmp-paths.ts";
 import { resolveChannelId } from "./channels.ts";
 import type { DownloadResult } from "./files.ts";
-import { DOWNLOAD_CONCURRENCY, downloadWithRetry } from "./parallel-download.ts";
+import { DOWNLOAD_CONCURRENCY, createDownloader } from "./parallel-download.ts";
 import { inferExt } from "./search-file-ext.ts";
 import { dateToUnixSeconds, resolveUserId } from "./search-query.ts";
-import { asArray, getString, isRecord } from "../lib/object-type-guards.ts";
+import { asArray, getNumber, getString, isRecord } from "../lib/object-type-guards.ts";
 
 export type ContentType = "any" | "text" | "image" | "snippet" | "file";
 
 type FoundFile = { title?: string; mimetype?: string; mode?: string; path: string };
-type Candidate = Omit<FoundFile, "path"> & { id: string; url: string; name: string };
-
-function toCandidate(f: Record<string, unknown>, contentType: ContentType): Candidate[] {
-  const mode = getString(f.mode);
-  const mimetype = getString(f.mimetype);
-  if (!passesFileContentTypeFilter({ mode, mimetype }, contentType)) {
-    return [];
-  }
-  const url = getString(f.url_private_download) ?? getString(f.url_private);
-  const id = getString(f.id);
-  if (!url || !id) {
-    return [];
-  }
-  const ext = inferExt({
-    mimetype,
-    filetype: getString(f.filetype),
-    name: getString(f.name),
-    title: getString(f.title),
-  });
-  const title = (getString(f.title) || getString(f.name) || "").trim() || undefined;
-  return [{ id, url, name: `${id}${ext ? `.${ext}` : ""}`, title, mimetype, mode }];
-}
-
-/** Download candidates in parallel until `out` holds `limit` files; a failure lets a later match in. */
-async function downloadUntilLimit(input: {
-  auth: SlackAuth;
-  destDir: string;
-  candidates: Candidate[];
-  limit: number;
-  out: FoundFile[];
-}): Promise<void> {
-  const { candidates, out } = input;
-  // A non-numeric --limit reaches here as NaN and has always meant no limit.
-  const limit = input.limit || Number.POSITIVE_INFINITY;
-  const byId = new Map<string, Promise<DownloadResult>>();
-  for (let next = 0; next < candidates.length && out.length < limit; ) {
-    // Never more in flight than are still wanted, so no file is fetched that a serial loop would skip.
-    const batch = candidates.slice(next, next + Math.min(DOWNLOAD_CONCURRENCY, limit - out.length));
-    next += batch.length;
-    const results = await Promise.all(
-      batch.map((c) => {
-        // A repeated id shares one path, so its downloads run one after the other.
-        const run = Promise.resolve(byId.get(c.id)).then(() =>
-          downloadWithRetry({
-            auth: input.auth,
-            url: c.url,
-            destDir: input.destDir,
-            preferredName: c.name,
-          }),
-        );
-        byId.set(c.id, run);
-        return run;
-      }),
-    );
-    for (const [i, result] of results.entries()) {
-      const { id, title, mimetype, mode } = batch[i]!;
-      if (result.ok) {
-        out.push({ title, mimetype, mode, path: result.path });
-      } else {
-        console.warn(`Warning: skipping file ${id}: ${result.error}`);
-      }
-    }
-  }
-}
+type Candidate = Omit<FoundFile, "path"> & {
+  id: string;
+  url: string;
+  name: string;
+  size?: number;
+};
 
 export async function searchFilesViaSearchApi(
   client: SlackApiClient,
@@ -92,14 +34,34 @@ export async function searchFilesViaSearchApi(
 
   const downloadsDir = await ensureDownloadsDir();
   const out: FoundFile[] = [];
-  const candidates = matches.flatMap((f) => toCandidate(f, input.contentType));
-  await downloadUntilLimit({
-    auth: input.auth,
-    destDir: downloadsDir,
-    candidates,
-    limit: input.limit,
-    out,
-  });
+  const candidates: Candidate[] = [];
+
+  for (const f of matches) {
+    const mode = getString(f.mode);
+    const mimetype = getString(f.mimetype);
+    if (!passesFileContentTypeFilter({ mode, mimetype }, input.contentType)) {
+      continue;
+    }
+    const url = getString(f.url_private_download) ?? getString(f.url_private);
+    if (!url) {
+      continue;
+    }
+    const ext = inferExt({
+      mimetype,
+      filetype: getString(f.filetype),
+      name: getString(f.name),
+      title: getString(f.title),
+    });
+    const id = getString(f.id);
+    if (!id) {
+      continue;
+    }
+    const title = (getString(f.title) || getString(f.name) || "").trim() || undefined;
+    const name = `${id}${ext ? `.${ext}` : ""}`;
+    candidates.push({ id, url, name, size: getNumber(f.size), title, mimetype, mode });
+  }
+
+  await downloadUntilLimit({ ...input, destDir: downloadsDir, candidates, out });
   return out;
 }
 
@@ -125,6 +87,7 @@ export async function searchFilesInChannelsFallback(
 
   const downloadsDir = await ensureDownloadsDir();
   const out: FoundFile[] = [];
+  const download = createDownloader();
 
   for (const channelId of channelIds) {
     let page = 1;
@@ -142,20 +105,40 @@ export async function searchFilesInChannelsFallback(
         break;
       }
 
-      const candidates = files.flatMap((f) => {
+      const candidates: Candidate[] = [];
+      for (const f of files) {
+        const mode = getString(f.mode);
+        const mimetype = getString(f.mimetype);
+        if (!passesFileContentTypeFilter({ mode, mimetype }, input.contentType)) {
+          continue;
+        }
+
         const title = (getString(f.title) || getString(f.name) || "").trim();
         if (queryLower && !title.toLowerCase().includes(queryLower)) {
-          return [];
+          continue;
         }
-        return toCandidate(f, input.contentType);
-      });
-      await downloadUntilLimit({
-        auth: input.auth,
-        destDir: downloadsDir,
-        candidates,
-        limit: input.limit,
-        out,
-      });
+
+        const url = getString(f.url_private_download) ?? getString(f.url_private);
+        if (!url) {
+          continue;
+        }
+
+        const ext = inferExt({
+          mimetype,
+          filetype: getString(f.filetype),
+          name: getString(f.name),
+          title: getString(f.title),
+        });
+        const id = getString(f.id);
+        if (!id) {
+          continue;
+        }
+        const name = `${id}${ext ? `.${ext}` : ""}`;
+        const size = getNumber(f.size);
+        candidates.push({ id, url, name, size, title: title || undefined, mimetype, mode });
+      }
+
+      await downloadUntilLimit({ ...input, destDir: downloadsDir, candidates, out, download });
       if (out.length >= input.limit) {
         return out;
       }
@@ -174,6 +157,51 @@ export async function searchFilesInChannelsFallback(
   }
 
   return out;
+}
+
+/** Download candidates in parallel until `out` holds `limit` files; a failure lets a later match in. */
+async function downloadUntilLimit(input: {
+  auth: SlackAuth;
+  destDir: string;
+  candidates: Candidate[];
+  limit: number;
+  out: FoundFile[];
+  download?: ReturnType<typeof createDownloader>;
+}): Promise<void> {
+  const { candidates, out, download = createDownloader() } = input;
+  // A non-numeric --limit reaches here as NaN and has always meant no limit.
+  const limit = input.limit || Number.POSITIVE_INFINITY;
+  const byId = new Map<string, Promise<DownloadResult>>();
+  for (let next = 0; next < candidates.length && out.length < limit; ) {
+    // Never more in flight than are still wanted, so no file is fetched that a serial loop would skip.
+    const batch = candidates.slice(next, next + Math.min(DOWNLOAD_CONCURRENCY, limit - out.length));
+    next += batch.length;
+    const settled = await Promise.allSettled(
+      batch.map((c) => {
+        // A repeated id shares one path, so its downloads run one after the other.
+        const run = Promise.resolve(byId.get(c.id)).then(() =>
+          download(
+            { auth: input.auth, url: c.url, destDir: input.destDir, preferredName: c.name },
+            c.size,
+          ),
+        );
+        byId.set(c.id, run);
+        return run;
+      }),
+    );
+    for (const [i, outcome] of settled.entries()) {
+      // Thrown only now, so nothing is still writing when the error is reported.
+      if (outcome.status === "rejected") {
+        throw outcome.reason;
+      }
+      const { id, title, mimetype, mode } = batch[i]!;
+      if (outcome.value.ok) {
+        out.push({ title, mimetype, mode, path: outcome.value.path });
+      } else {
+        console.warn(`Warning: skipping file ${id}: ${outcome.value.error}`);
+      }
+    }
+  }
 }
 
 function passesFileContentTypeFilter(

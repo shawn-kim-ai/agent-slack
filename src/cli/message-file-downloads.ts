@@ -2,7 +2,7 @@ import type { SlackAuth } from "../slack/client.ts";
 import type { SlackMessageSummary } from "../slack/messages.ts";
 import { ensureDownloadsDir } from "../lib/tmp-paths.ts";
 import { type DownloadResult, SlackDownloadError, writeDownloadErrorFile } from "../slack/files.ts";
-import { DOWNLOAD_CONCURRENCY, downloadWithRetry } from "../slack/parallel-download.ts";
+import { DOWNLOAD_CONCURRENCY, createDownloader } from "../slack/parallel-download.ts";
 import { mapLimit } from "../lib/map-limit.ts";
 import { htmlToMarkdown } from "../slack/html-to-md.ts";
 import { readFile, writeFile } from "node:fs/promises";
@@ -56,14 +56,19 @@ async function downloadCanvasAsMarkdown(input: {
   fileId: string;
   url: string;
   destDir: string;
+  size?: number;
+  download: ReturnType<typeof createDownloader>;
 }): Promise<string> {
-  const download = await downloadWithRetry({
-    auth: input.auth,
-    url: input.url,
-    destDir: input.destDir,
-    preferredName: `${input.fileId}.html`,
-    options: { allowHtml: true },
-  });
+  const download = await input.download(
+    {
+      auth: input.auth,
+      url: input.url,
+      destDir: input.destDir,
+      preferredName: `${input.fileId}.html`,
+      options: { allowHtml: true },
+    },
+    input.size,
+  );
   if (!download.ok) {
     throw new SlackDownloadError(download.error, download.httpStatus);
   }
@@ -97,8 +102,15 @@ export async function downloadMessageFiles(input: {
   const files = [...unique.values()];
   const warnings: (string | undefined)[] = [];
 
-  try {
-    await mapLimit(files, DOWNLOAD_CONCURRENCY, async (file, index) => {
+  const download = createDownloader();
+  let failure: { error: unknown } | undefined;
+
+  // Never rejects: an unexpected error is thrown only after the active downloads have settled.
+  await mapLimit(files, DOWNLOAD_CONCURRENCY, async (file, index) => {
+    if (failure) {
+      return;
+    }
+    try {
       const isCanvas = file.mode != null && CANVAS_MODES.has(file.mode);
       const url = (
         isCanvas
@@ -113,6 +125,8 @@ export async function downloadMessageFiles(input: {
             fileId: file.id,
             url,
             destDir: downloadsDir,
+            size: file.size,
+            download,
           });
           downloadedPaths[file.id] = { ok: true, path };
         } catch (err) {
@@ -134,12 +148,15 @@ export async function downloadMessageFiles(input: {
         }
       } else {
         const ext = inferFileExtension(file);
-        const result = await downloadWithRetry({
-          auth: input.auth,
-          url,
-          destDir: downloadsDir,
-          preferredName: `${file.id}${ext ? `.${ext}` : ""}`,
-        });
+        const result = await download(
+          {
+            auth: input.auth,
+            url,
+            destDir: downloadsDir,
+            preferredName: `${file.id}${ext ? `.${ext}` : ""}`,
+          },
+          file.size,
+        );
         if (!result.ok) {
           downloadedPaths[file.id] = {
             ...result,
@@ -154,14 +171,19 @@ export async function downloadMessageFiles(input: {
           downloadedPaths[file.id] = result;
         }
       }
-    });
-  } finally {
-    // Print in message order, not completion order.
-    for (const warning of warnings) {
-      if (warning) {
-        console.error(warning);
-      }
+    } catch (error) {
+      failure ??= { error };
     }
+  });
+
+  // Print in message order, not completion order.
+  for (const warning of warnings) {
+    if (warning) {
+      console.error(warning);
+    }
+  }
+  if (failure) {
+    throw failure.error;
   }
 
   return downloadedPaths;

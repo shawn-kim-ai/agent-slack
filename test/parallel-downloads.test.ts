@@ -18,6 +18,7 @@ const fileFor = (id: string) => ({
   filetype: "text",
   mode: "snippet",
   url_private_download: `https://files.slack.com/${id}`,
+  size: 1000,
 });
 const messageFor = (id: string) => ({
   channel_id: "C1",
@@ -76,7 +77,7 @@ describe("parallel file downloads", () => {
       messages: [...ids(25), "F1"].map(messageFor),
     });
 
-    expect(stats.peak).toBe(10);
+    expect(stats.peak).toBe(5);
     expect(stats.calls).toHaveLength(25);
     expect(errors.mock.calls.map((c) => String(c[0]).slice(0, 25))).toEqual([
       "Warning: skipping file F2",
@@ -110,6 +111,99 @@ describe("parallel file downloads", () => {
     expect([...stats.calls].sort()).toEqual(["F0", "F1", "F2", "F3"]);
     expect(stats.peak).toBeGreaterThan(1);
     warnings.mockRestore();
+  });
+
+  for (const limit of [1, 3, 6]) {
+    for (const refusal of [429, "drop"] as const) {
+      test(`a server that allows ${limit} at once (${refusal}) gives the serial result`, async () => {
+        let inFlight = 0;
+        globalThis.fetch = (async (url: string) => {
+          const refused = ++inFlight > limit;
+          await Bun.sleep(refused ? 1 : 5);
+          inFlight--;
+          if (refused && refusal === "drop") {
+            throw new Error("connection refused");
+          }
+          const status = refused ? 429 : basename(url) === "F2" ? 404 : 200;
+          const headers = { "content-type": "text/plain", "Retry-After": "1" };
+          return new Response("ok", { status, headers });
+        }) as unknown as typeof fetch;
+        const errors = spyOn(console, "error").mockImplementation(() => {});
+        const warnings = spyOn(console, "warn").mockImplementation(() => {});
+
+        const result = await downloadMessageFiles({
+          auth: AUTH,
+          messages: ids(20).map(messageFor),
+        });
+        const found = await searchFilesViaSearchApi({} as SlackApiClient, {
+          auth: AUTH,
+          slack_query: "",
+          limit: 20,
+          contentType: "any",
+          rawMatches: ids(30)
+            .map((id) => `S${id}`)
+            .map(fileFor),
+        });
+
+        expect(ids(20).filter((id) => !result[id]!.ok)).toEqual(["F2"]);
+        expect(found.map((f) => basename(f.path))).toEqual(ids(20).map((id) => `S${id}.txt`));
+        expect(errors.mock.calls).toHaveLength(1);
+        expect(warnings.mock.calls).toHaveLength(0);
+        errors.mockRestore();
+        warnings.mockRestore();
+      });
+    }
+  }
+
+  test("waits for Retry-After when the user allows that wait", async () => {
+    const times: number[] = [];
+    globalThis.fetch = (async () => {
+      times.push(Date.now());
+      const status = times.length === 1 ? 429 : 200;
+      const headers = { "content-type": "text/plain", "Retry-After": "1" };
+      return new Response("ok", { status, headers });
+    }) as unknown as typeof fetch;
+    process.env.AGENT_SLACK_RATE_LIMIT_MAX_WAIT_MS = "1000";
+    try {
+      const result = await downloadMessageFiles({ auth: AUTH, messages: [messageFor("F1")] });
+      expect(result.F1?.ok).toBe(true);
+      expect(times[1]! - times[0]!).toBeGreaterThan(900);
+    } finally {
+      delete process.env.AGENT_SLACK_RATE_LIMIT_MAX_WAIT_MS;
+    }
+  });
+
+  test("runs large files and files of unknown size one at a time", async () => {
+    for (const size of [5 * 1024 * 1024, undefined]) {
+      const stats = mockDownloads(() => 200);
+      await downloadMessageFiles({
+        auth: AUTH,
+        messages: ids(3).map((id) => ({
+          ...messageFor(id),
+          files: [{ ...fileFor(`${id}-${size}`), size }],
+        })),
+      });
+      expect(stats.peak).toBe(1);
+    }
+  });
+
+  test("reports an unexpected error only after active downloads settle", async () => {
+    let inFlight = 0;
+    let started = 0;
+    globalThis.fetch = (async (url: string) => {
+      started++;
+      inFlight++;
+      await Bun.sleep(basename(url).length > 100 ? 1 : 30);
+      inFlight--;
+      return new Response("ok", { headers: { "content-type": "text/plain" } });
+    }) as unknown as typeof fetch;
+
+    // A name too long for the file system makes the write fail.
+    const messages = ["F".repeat(300), ...ids(20)].map(messageFor);
+    await expect(downloadMessageFiles({ auth: AUTH, messages })).rejects.toThrow();
+
+    expect(inFlight).toBe(0);
+    expect(started).toBe(5);
   });
 
   test("asks files.info only when output or download needs it", async () => {
