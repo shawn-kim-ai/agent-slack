@@ -8,6 +8,12 @@ if ! command -v bun >/dev/null 2>&1; then
   exit 1
 fi
 
+# Older Bun writes cross-compiled bytecode that segfaults on launch (oven-sh/bun#18416).
+if ! bun -e 'process.exit(Bun.semver.satisfies(Bun.version, ">=1.4.1") ? 0 : 1)'; then
+  printf '%s\n' "error: bun 1.4.1 or later is required to build release assets" >&2
+  exit 1
+fi
+
 version=$(node -p "require('./package.json').version")
 tag="v$version"
 
@@ -18,7 +24,8 @@ build() {
   target=$1
   outfile=$2
   printf '%s\n' "Building $outfile ($target)"
-  bun build src/index.ts --compile --target="$target" --outfile="$outdir/$outfile" --define "AGENT_SLACK_BUILD_VERSION='$version'"
+  # Bytecode skips JS parsing at startup. No --minify: it mangles names and stack traces.
+  bun build src/index.ts --compile --bytecode --format=esm --target="$target" --outfile="$outdir/$outfile" --define "AGENT_SLACK_BUILD_VERSION='$version'"
 }
 
 build "bun-darwin-arm64" "agent-slack-darwin-arm64"

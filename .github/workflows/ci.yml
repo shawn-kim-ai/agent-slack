@@ -55,7 +55,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content package.json | ConvertFrom-Json).version
-          bun build src/index.ts --compile --outfile=dist/agent-slack-smoke.exe --define "AGENT_SLACK_BUILD_VERSION='$version'"
+          bun build src/index.ts --compile --bytecode --format=esm --outfile=dist/agent-slack-smoke.exe --define "AGENT_SLACK_BUILD_VERSION='$version'"
           if ($LASTEXITCODE -ne 0) {
             throw "bun build --compile failed with exit code $LASTEXITCODE"
           }
