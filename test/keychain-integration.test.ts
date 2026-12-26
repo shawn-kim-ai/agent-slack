@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 
 describe("keychain integration", () => {
-  for (const fixture of ["auto-refresh", "linux-safe-storage"]) {
+  for (const fixture of ["auto-refresh", "keychain-reads", "linux-safe-storage"]) {
     test.skipIf(fixture === "linux-safe-storage" && process.platform === "win32")(fixture, () => {
       const temp = mkdtempSync(join(tmpdir(), "agent-slack-test-"));
       try {

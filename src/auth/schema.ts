@@ -23,6 +23,7 @@ export const WorkspaceSchema = z.object({
 });
 
 export type Workspace = z.infer<typeof WorkspaceSchema>;
+export type WorkspaceInfo = Omit<Workspace, "auth">;
 
 export const CredentialsSchema = z.object({
   version: z.literal(1),

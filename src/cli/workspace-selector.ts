@@ -1,8 +1,8 @@
-import type { Workspace } from "../auth/schema.ts";
+import type { WorkspaceInfo } from "../auth/schema.ts";
 
-export type WorkspaceSelectorResult = {
-  match: Workspace | null;
-  ambiguous: Workspace[];
+export type WorkspaceSelectorResult<T extends WorkspaceInfo> = {
+  match: T | null;
+  ambiguous: T[];
 };
 
 function normalizeUrl(u: string): string {
@@ -10,7 +10,7 @@ function normalizeUrl(u: string): string {
   return `${url.protocol}//${url.host}`;
 }
 
-function normalizedWorkspaceCandidates(workspace: Workspace): string[] {
+function normalizedWorkspaceCandidates(workspace: WorkspaceInfo): string[] {
   let host = "";
   try {
     host = new URL(workspace.workspace_url).host.toLowerCase();
@@ -27,10 +27,10 @@ function normalizedWorkspaceCandidates(workspace: Workspace): string[] {
   ].filter(Boolean);
 }
 
-export function resolveWorkspaceSelector(
-  workspaces: Workspace[],
+export function resolveWorkspaceSelector<T extends WorkspaceInfo>(
+  workspaces: T[],
   selector: string,
-): WorkspaceSelectorResult {
+): WorkspaceSelectorResult<T> {
   const raw = selector.trim();
   if (!raw) {
     return { match: null, ambiguous: [] };
