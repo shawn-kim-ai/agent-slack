@@ -30,9 +30,7 @@ export async function enrichFiles(
 ): Promise<SlackFileSummary[]> {
   const out: SlackFileSummary[] = [];
   for (const f of files) {
-    // Snippet content is never printed, so ask only for what output and downloads need.
-    const incomplete = f.mode === "snippet" && !(f.name && f.mimetype && f.filetype);
-    if (incomplete || !f.url_private_download) {
+    if (f.mode === "snippet" || !f.url_private_download) {
       try {
         const info = await client.api("files.info", { file: f.id });
         const file = isRecord(info.file) ? info.file : null;
@@ -46,7 +44,6 @@ export async function enrichFiles(
           permalink: f.permalink ?? getString(file?.permalink),
           url_private: f.url_private ?? getString(file?.url_private),
           url_private_download: f.url_private_download ?? getString(file?.url_private_download),
-          size: f.size ?? getNumber(file?.size),
           snippet: {
             content: getString(file?.content),
             language: getString(file?.filetype),

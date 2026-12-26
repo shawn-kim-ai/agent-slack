@@ -61,7 +61,7 @@ export async function searchFilesViaSearchApi(
     candidates.push({ id, url, name, size: getNumber(f.size), title, mimetype, mode });
   }
 
-  const download = createDownloader(Math.min(candidates.length, input.limit || candidates.length));
+  const download = createDownloader();
   await downloadUntilLimit({ ...input, destDir: downloadsDir, candidates, out, download });
   return out;
 }
@@ -88,7 +88,7 @@ export async function searchFilesInChannelsFallback(
 
   const downloadsDir = await ensureDownloadsDir();
   const out: FoundFile[] = [];
-  const download = createDownloader(input.limit);
+  const download = createDownloader();
 
   for (const channelId of channelIds) {
     let page = 1;

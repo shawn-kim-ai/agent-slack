@@ -1,7 +1,6 @@
 import { Command } from "commander";
 import { getPackageVersion } from "./lib/version.ts";
 import { shouldStartCommandWatchdog } from "./cli/command-watchdog.ts";
-import { getCommandTimeoutMs } from "./lib/command-timeout.ts";
 import { createCliContext } from "./cli/context.ts";
 import { registerAuthCommand } from "./cli/auth-command.ts";
 import { registerCanvasCommand } from "./cli/canvas-command.ts";
@@ -17,6 +16,20 @@ import { registerApiCommand } from "./cli/api-command.ts";
 import { backgroundUpdateCheck, cleanupStaleBackupBinary } from "./lib/update.ts";
 
 const program = new Command();
+const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+
+function getCommandTimeoutMs(): number {
+  const raw = process.env.AGENT_SLACK_COMMAND_TIMEOUT_MS?.trim();
+  if (!raw) {
+    return DEFAULT_COMMAND_TIMEOUT_MS;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_COMMAND_TIMEOUT_MS;
+  }
+  return Math.floor(parsed);
+}
+
 function startCommandWatchdog(args: string[]): void {
   if (!shouldStartCommandWatchdog(args)) {
     return;

@@ -4,7 +4,6 @@ import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { downloadMessageFiles } from "../src/cli/message-file-downloads.ts";
 import type { SlackApiClient, SlackAuth } from "../src/slack/client.ts";
-import { enrichFiles } from "../src/slack/message-api-parsing.ts";
 import { searchFilesViaSearchApi } from "../src/slack/search-files.ts";
 
 const AUTH: SlackAuth = { auth_type: "standard", token: "xoxb-test" };
@@ -86,13 +85,16 @@ describe("parallel file downloads", () => {
     errors.mockRestore();
   });
 
-  test("retries a dropped connection once", async () => {
-    const stats = mockDownloads((_id, attempt) => (attempt === 1 ? "drop" : 200));
+  test("retries a dropped connection once, only after downloads overlapped", async () => {
+    const stats = mockDownloads((id, attempt) => (id === "F1" && attempt === 1 ? "drop" : 200));
 
-    const result = await downloadMessageFiles({ auth: AUTH, messages: [messageFor("F1")] });
+    const result = await downloadMessageFiles({
+      auth: AUTH,
+      messages: ["F0", "F1"].map(messageFor),
+    });
 
     expect(result.F1?.ok).toBe(true);
-    expect(stats.calls).toHaveLength(2);
+    expect(stats.calls).toHaveLength(3);
   });
 
   test("search files fetches no more than --limit needs and replaces failures", async () => {
@@ -155,88 +157,29 @@ describe("parallel file downloads", () => {
     }
   }
 
-  test("waits for Retry-After when the user allows that wait", async () => {
-    const times: number[] = [];
-    globalThis.fetch = (async () => {
-      times.push(Date.now());
-      const status = times.length === 1 ? 429 : 200;
-      const headers = { "content-type": "text/plain", "Retry-After": "1" };
-      return new Response("ok", { status, headers });
-    }) as unknown as typeof fetch;
-    process.env.AGENT_SLACK_RATE_LIMIT_MAX_WAIT_MS = "1000";
-    try {
-      const result = await downloadMessageFiles({ auth: AUTH, messages: [messageFor("F1")] });
-      expect(result.F1?.ok).toBe(true);
-      expect(times[1]! - times[0]!).toBeGreaterThan(900);
-    } finally {
-      delete process.env.AGENT_SLACK_RATE_LIMIT_MAX_WAIT_MS;
-    }
-  });
-
-  /** Allows `perWindow` downloads in each window of one second. */
-  function mockWindow(perWindow: number, retryAfter?: number) {
+  /** Allows `perWindow` downloads in each window of 500ms. */
+  function mockWindow(perWindow: number) {
     let windowStart = 0;
     let used = 0;
-    const stats = { calls: 0 };
     globalThis.fetch = (async () => {
-      stats.calls++;
-      await Bun.sleep(5);
-      if (Date.now() - windowStart >= 1000) {
+      if (Date.now() - windowStart >= 500) {
         windowStart = Date.now();
         used = 0;
       }
       const status = ++used > perWindow ? 429 : 200;
-      const headers = { "content-type": "text/plain", "Retry-After": String(retryAfter ?? 1) };
-      return new Response("ok", { status, headers });
+      await Bun.sleep(100);
+      return new Response("ok", { status, headers: { "content-type": "text/plain" } });
     }) as unknown as typeof fetch;
-    return stats;
   }
 
-  test("does not wait when the remaining downloads would then pass the watchdog", async () => {
-    process.env.AGENT_SLACK_COMMAND_TIMEOUT_MS = String(Math.ceil(process.uptime() * 1000) + 3000);
-    const stats = mockWindow(8);
+  test("catches up with a serial run before it retries a rate limit", async () => {
+    mockWindow(8);
     const errors = spyOn(console, "error").mockImplementation(() => {});
-    try {
-      const result = await downloadMessageFiles({ auth: AUTH, messages: ids(100).map(messageFor) });
-      expect(Object.values(result).filter((r) => r.ok)).toHaveLength(8);
-      // Refused files are asked for once, plus at most one retry for those that overlapped.
-      expect(stats.calls).toBeLessThanOrEqual(105);
-    } finally {
-      errors.mockRestore();
-      delete process.env.AGENT_SLACK_COMMAND_TIMEOUT_MS;
-    }
+    const result = await downloadMessageFiles({ auth: AUTH, messages: ids(20).map(messageFor) });
+    // Every request takes 100ms, so one at a time never reaches 8 in a window of 500ms.
+    expect(Object.values(result).filter((r) => !r.ok)).toHaveLength(0);
+    errors.mockRestore();
   });
-
-  for (const [name, env, retryAfter, ok] of [
-    ["waits out a short window that parallel downloads hit", undefined, undefined, 20],
-    ["does not wait longer than 10 seconds", undefined, 11, 8],
-    ["keeps a wait limit that the user set", "0", undefined, 8],
-  ] as const) {
-    test(
-      name,
-      async () => {
-        // The test runner has been up longer than a real command.
-        process.env.AGENT_SLACK_COMMAND_TIMEOUT_MS = "100000000";
-        if (env !== undefined) {
-          process.env.AGENT_SLACK_RATE_LIMIT_MAX_WAIT_MS = env;
-        }
-        mockWindow(8, retryAfter);
-        const errors = spyOn(console, "error").mockImplementation(() => {});
-        try {
-          const result = await downloadMessageFiles({
-            auth: AUTH,
-            messages: ids(20).map(messageFor),
-          });
-          expect(Object.values(result).filter((r) => r.ok)).toHaveLength(ok);
-        } finally {
-          errors.mockRestore();
-          delete process.env.AGENT_SLACK_COMMAND_TIMEOUT_MS;
-          delete process.env.AGENT_SLACK_RATE_LIMIT_MAX_WAIT_MS;
-        }
-      },
-      15_000,
-    );
-  }
 
   test("runs large files and files of unknown size one at a time", async () => {
     for (const size of [5 * 1024 * 1024, undefined]) {
@@ -269,23 +212,5 @@ describe("parallel file downloads", () => {
 
     expect(inFlight).toBe(0);
     expect(started).toBe(5);
-  });
-
-  test("asks files.info only when output or download needs it", async () => {
-    const asked: unknown[] = [];
-    const client = {
-      api: async (_method: string, params: Record<string, unknown>) => {
-        asked.push(params.file);
-        return { file: {} };
-      },
-    } as unknown as SlackApiClient;
-
-    await enrichFiles(client, [
-      fileFor("F1"),
-      { ...fileFor("F2"), url_private_download: undefined },
-      { ...fileFor("F3"), filetype: undefined },
-    ]);
-
-    expect(asked).toEqual(["F2", "F3"]);
   });
 });

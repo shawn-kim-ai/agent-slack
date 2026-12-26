@@ -22,7 +22,7 @@ function getSlackApiTimeoutMs(): number {
   return Math.floor(parsed);
 }
 
-export function getSlackRateLimitMaxWaitMs(): number {
+function getSlackRateLimitMaxWaitMs(): number {
   const raw = process.env.AGENT_SLACK_RATE_LIMIT_MAX_WAIT_MS?.trim();
   if (!raw) {
     return DEFAULT_SLACK_RATE_LIMIT_MAX_WAIT_MS;
