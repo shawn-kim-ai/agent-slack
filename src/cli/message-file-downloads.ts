@@ -4,6 +4,7 @@ import { ensureDownloadsDir } from "../lib/tmp-paths.ts";
 import { type DownloadResult, SlackDownloadError, writeDownloadErrorFile } from "../slack/files.ts";
 import { DOWNLOAD_CONCURRENCY, createDownloader } from "../slack/parallel-download.ts";
 import { mapLimit } from "../lib/map-limit.ts";
+import type { ListedFile } from "../slack/message-compact.ts";
 import { htmlToMarkdown } from "../slack/html-to-md.ts";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -89,7 +90,17 @@ async function downloadCanvasAsMarkdown(input: {
 export async function downloadMessageFiles(input: {
   auth: SlackAuth;
   messages: SlackMessageSummary[];
-}): Promise<Record<string, DownloadResult>> {
+  download?: boolean;
+}): Promise<Record<string, ListedFile>> {
+  if (input.download === false) {
+    // List the files a download run would list: those with a URL.
+    return Object.fromEntries(
+      input.messages
+        .flatMap((m) => m.files ?? [])
+        .filter((f) => f.url_private_download || f.url_private)
+        .map((f) => [f.id, { ok: true }]),
+    );
+  }
   const downloadedPaths: Record<string, DownloadResult> = {};
   const downloadsDir = await ensureDownloadsDir();
 

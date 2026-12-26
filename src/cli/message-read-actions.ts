@@ -36,6 +36,8 @@ export async function handleMessageGet(input: {
   }
   const workspaceUrl = input.ctx.effectiveWorkspaceUrl(input.options.workspace);
 
+  const { download } = input.options;
+
   return input.ctx.withAutoRefresh({
     workspaceUrl: target.kind === "url" ? target.ref.workspace_url : workspaceUrl,
     work: async () => {
@@ -44,9 +46,9 @@ export async function handleMessageGet(input: {
         warnOnTruncatedSlackUrl(ref);
         const { client, auth } = await input.ctx.getClientForWorkspace(ref.workspace_url);
         const includeReactions = Boolean(input.options.includeReactions);
-        const msg = await fetchMessage(client, { ref, includeReactions });
+        const msg = await fetchMessage(client, { ref, includeReactions, download });
         const thread = await getThreadSummary(client, { channelId: ref.channel_id, msg });
-        const downloadedPaths = await downloadMessageFiles({ auth, messages: [msg] });
+        const downloadedPaths = await downloadMessageFiles({ auth, messages: [msg], download });
         const maxBodyChars = Number.parseInt(input.options.maxBodyChars, 10);
         const referencedUserIds = collectReferencedUserIds([msg], {
           includeReactions,
@@ -93,9 +95,9 @@ export async function handleMessageGet(input: {
         raw: input.targetInput,
       };
 
-      const msg = await fetchMessage(client, { ref, includeReactions });
+      const msg = await fetchMessage(client, { ref, includeReactions, download });
       const thread = await getThreadSummary(client, { channelId, msg });
-      const downloadedPaths = await downloadMessageFiles({ auth, messages: [msg] });
+      const downloadedPaths = await downloadMessageFiles({ auth, messages: [msg], download });
       const maxBodyChars = Number.parseInt(input.options.maxBodyChars, 10);
       const referencedUserIds = collectReferencedUserIds([msg], {
         includeReactions,
@@ -136,6 +138,8 @@ export async function handleMessageList(input: {
   }
   const workspaceUrl = input.ctx.effectiveWorkspaceUrl(input.options.workspace);
 
+  const { download } = input.options;
+
   return input.ctx.withAutoRefresh({
     workspaceUrl: target.kind === "url" ? target.ref.workspace_url : workspaceUrl,
     work: async () => {
@@ -153,7 +157,7 @@ export async function handleMessageList(input: {
         warnOnTruncatedSlackUrl(ref);
         const { client, auth } = await input.ctx.getClientForWorkspace(ref.workspace_url);
         const includeReactions = Boolean(input.options.includeReactions);
-        const msg = await fetchMessage(client, { ref, includeReactions });
+        const msg = await fetchMessage(client, { ref, includeReactions, download });
         const rootTs = msg.thread_ts ?? msg.ts;
         const threadMessages = await fetchThread(client, {
           channelId: ref.channel_id,
@@ -161,8 +165,13 @@ export async function handleMessageList(input: {
           oldest: input.options.oldest?.trim(),
           latest: input.options.latest?.trim(),
           includeReactions,
+          download,
         });
-        const downloadedPaths = await downloadMessageFiles({ auth, messages: threadMessages });
+        const downloadedPaths = await downloadMessageFiles({
+          auth,
+          messages: threadMessages,
+          download,
+        });
         const maxBodyChars = Number.parseInt(input.options.maxBodyChars, 10);
         const referencedUserIds = collectReferencedUserIds(threadMessages, {
           includeReactions,
@@ -213,8 +222,13 @@ export async function handleMessageList(input: {
           includeReactions: includeReactions || hasReactionFilters,
           withReactions,
           withoutReactions,
+          download,
         });
-        const downloadedPaths = await downloadMessageFiles({ auth, messages: channelMessages });
+        const downloadedPaths = await downloadMessageFiles({
+          auth,
+          messages: channelMessages,
+          download,
+        });
         const maxBodyChars = Number.parseInt(input.options.maxBodyChars, 10);
         const referencedUserIds = collectReferencedUserIds(channelMessages, {
           includeReactions,
@@ -253,7 +267,7 @@ export async function handleMessageList(input: {
             raw: input.targetInput,
           };
           const includeReactions = Boolean(input.options.includeReactions);
-          const msg = await fetchMessage(client, { ref, includeReactions });
+          const msg = await fetchMessage(client, { ref, includeReactions, download });
           return msg.thread_ts ?? msg.ts;
         })());
 
@@ -264,8 +278,13 @@ export async function handleMessageList(input: {
         oldest: input.options.oldest?.trim(),
         latest: input.options.latest?.trim(),
         includeReactions,
+        download,
       });
-      const downloadedPaths = await downloadMessageFiles({ auth, messages: threadMessages });
+      const downloadedPaths = await downloadMessageFiles({
+        auth,
+        messages: threadMessages,
+        download,
+      });
       const maxBodyChars = Number.parseInt(input.options.maxBodyChars, 10);
       const referencedUserIds = collectReferencedUserIds(threadMessages, {
         includeReactions,

@@ -487,6 +487,8 @@ When to use which:
 
 `message get/list` auto-download attached files to an agent-friendly temp directory and return file metadata in `message.files[]`, including `name` when Slack provides the original filename and `path` for the local download. Failed downloads keep the attachment entry, preserve `message.files[].path` with a local `.download-error.txt` file, and include `message.files[].error`. `search messages` and `search all` use the same attachment shape for message results, while `search files` skips entries whose download fails. Use `search messages --content-type file` when you also need the source-message permalink for a reply.
 
+Pass `--no-download` to `message get`, `message list`, or `search messages` when you only need the text. No file is downloaded, and `files[]` lists `name`, `mimetype`, and `mode` without a `path`. `search files` and `search all` reject this option because they need local paths.
+
 - macOS default: `~/.agent-slack/tmp/downloads/`
 
 Agents can read those paths directly (e.g. snippets as `.txt`, images as `.png`).
