@@ -1,4 +1,4 @@
-import type { WebClient } from "@slack/web-api";
+import type * as SlackWebApi from "@slack/web-api";
 import { getUserAgent } from "../lib/version.ts";
 import { normalizeSlackWorkspaceUrl } from "./workspace-url.ts";
 
@@ -72,7 +72,7 @@ function isAbortOrTimeoutError(error: unknown): boolean {
 
 export class SlackApiClient {
   private auth: SlackAuth;
-  private web?: Promise<WebClient>;
+  private web?: SlackWebApi.WebClient;
   private workspaceUrl?: string;
 
   constructor(auth: SlackAuth, options?: { workspaceUrl?: string }) {
@@ -81,6 +81,15 @@ export class SlackApiClient {
       auth.auth_type === "browser" && options?.workspaceUrl
         ? normalizeSlackWorkspaceUrl(options.workspaceUrl)
         : options?.workspaceUrl;
+    if (auth.auth_type === "standard") {
+      // require() here: browser tokens skip the slowest import; construction stays synchronous.
+      const slack = require("@slack/web-api") as typeof SlackWebApi;
+      this.web = new slack.WebClient(auth.token, {
+        timeout: getSlackApiTimeoutMs(),
+        retryConfig: { retries: 0 },
+        rejectRateLimitedCalls: true,
+      });
+    }
   }
 
   /**
@@ -178,17 +187,10 @@ export class SlackApiClient {
     params: Record<string, unknown> = {},
   ): Promise<Record<string, unknown>> {
     if (this.auth.auth_type === "standard") {
-      // Loaded on demand: importing @slack/web-api dominates startup for browser tokens.
-      const { token } = this.auth;
-      this.web ??= import("@slack/web-api").then(
-        ({ WebClient }) =>
-          new WebClient(token, {
-            timeout: getSlackApiTimeoutMs(),
-            retryConfig: { retries: 0 },
-            rejectRateLimitedCalls: true,
-          }),
-      );
-      return (await (await this.web).apiCall(method, params)) as unknown as Record<string, unknown>;
+      if (!this.web) {
+        throw new Error("WebClient not initialized");
+      }
+      return (await this.web.apiCall(method, params)) as unknown as Record<string, unknown>;
     }
 
     if (!this.workspaceUrl) {
