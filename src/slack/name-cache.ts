@@ -8,14 +8,6 @@ import { hashWorkspaceUrl } from "./user-cache.ts";
 // Remembers name -> ID between runs. An entry is only a hint: verify it with Slack before use.
 const CACHE_VERSION = 1;
 const MAX_ENTRIES = 200;
-// These say nothing about the entry, so they must not turn into a full scan.
-const TRANSIENT_ERRORS = new Set([
-  "ratelimited",
-  "internal_error",
-  "fatal_error",
-  "service_unavailable",
-  "request_timeout",
-]);
 
 type NameKind = "users" | "channels";
 /** `pages` is how many list calls the scan needed to find the name. */
@@ -55,7 +47,7 @@ export async function rememberNames(
   }
 }
 
-/** True only if `id` is still the live user or channel with this name. */
+/** True only if Slack confirms that `id` is still the live user or channel with this name. */
 export async function isStillNamed(
   client: SlackApiClient,
   input: { kind: NameKind; id: string; name: string },
@@ -67,13 +59,9 @@ export async function isStillNamed(
       kind === "users"
         ? await client.api("users.info", { user: id })
         : await client.api("conversations.info", { channel: id });
-  } catch (err: unknown) {
-    const data = isRecord(err) && isRecord(err.data) ? err.data : null;
-    const code = data ? getString(data.error) : undefined;
-    if (code && !TRANSIENT_ERRORS.has(code)) {
-      return false;
-    }
-    throw err;
+  } catch {
+    // Whatever went wrong, the scan that would have run without a cache still can.
+    return false;
   }
   const found = kind === "users" ? resp.user : resp.channel;
   if (!isRecord(found) || getString(found.id) !== id) {

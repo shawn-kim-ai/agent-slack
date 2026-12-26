@@ -132,26 +132,20 @@ describe.each(kinds)("remembered $kind", ({ list, info, gone, resolve, missing, 
     expect(next.calls).not.toContain(info);
   });
 
-  test.each(["ratelimited", "internal_error"])("%s on the check surfaces", async (infoError) => {
+  test.each([
+    "missing_scope",
+    "user_not_found",
+    "channel_not_found",
+    "ratelimited",
+    "internal_error",
+  ])("%s on the check falls back to the scan", async (infoError) => {
     const items = make();
-    await resolve(fakeSlack(items).client);
+    const id = await resolve(fakeSlack(items).client);
 
     const next = fakeSlack(items, { infoError });
-    expect(await attempt(next.client)).toBe(infoError);
-    expect(scans(next.calls)).toBe(0);
+    expect(await resolve(next.client)).toBe(id!);
+    expect(scans(next.calls)).toBe(3);
   });
-
-  test.each(["missing_scope", "user_not_found", "channel_not_found"])(
-    "%s on the check falls back to the scan",
-    async (infoError) => {
-      const items = make();
-      const id = await resolve(fakeSlack(items).client);
-
-      const next = fakeSlack(items, { infoError });
-      expect(await resolve(next.client)).toBe(id!);
-      expect(scans(next.calls)).toBe(3);
-    },
-  );
 
   test("an unknown workspace is never cached", async () => {
     const items = make();
