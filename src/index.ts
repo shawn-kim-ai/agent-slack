@@ -14,6 +14,7 @@ import { registerChannelCommand } from "./cli/channel-command.ts";
 import { registerWorkflowCommand } from "./cli/workflow-command.ts";
 import { registerApiCommand } from "./cli/api-command.ts";
 import { backgroundUpdateCheck, cleanupStaleBackupBinary } from "./lib/update.ts";
+import { setDownloadDeadline } from "./slack/files.ts";
 
 const program = new Command();
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
@@ -42,6 +43,8 @@ function startCommandWatchdog(args: string[]): void {
     process.exit(124);
   }, timeoutMs);
   (timer as { unref?: () => void }).unref?.();
+  // Leave up to 3s (less for short timeouts) to print what was read.
+  setDownloadDeadline(timeoutMs - Math.min(3000, timeoutMs / 5));
 }
 
 program
