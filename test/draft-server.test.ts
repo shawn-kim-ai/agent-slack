@@ -83,6 +83,20 @@ describe("draft editor session", () => {
     }
   });
 
+  // A remote stylesheet or script holds back first paint and typing until the host answers.
+  test("serves a page that loads nothing from the network", async () => {
+    const editor = await startEditor();
+    try {
+      const page = await call(editor.url, { path: editor.url.pathname + editor.url.search });
+      expect(page.body).not.toMatch(
+        /<(link|script|img|iframe)\b[^>]*\b(href|src)\s*=\s*"(https?:)?\/\//,
+      );
+      expect(page.body).not.toMatch(/@import|url\(\s*["']?(https?:)?\/\//);
+    } finally {
+      await stopEditor(editor);
+    }
+  });
+
   test("protects the editor and send endpoint", async () => {
     const editor = await startEditor();
     const token = editor.url.searchParams.get("t");
