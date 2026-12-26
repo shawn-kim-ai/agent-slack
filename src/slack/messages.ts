@@ -3,6 +3,7 @@ import type { SlackApiClient } from "./client.ts";
 import { slackMrkdwnToMarkdown } from "./mrkdwn.ts";
 import { asArray, getNumber, getString, isRecord } from "../lib/object-type-guards.ts";
 import { enrichFiles, toSlackFileSummary } from "./message-api-parsing.ts";
+import { createHistoryPager } from "./history-pages.ts";
 
 export type SlackFileSummary = {
   id: string;
@@ -167,15 +168,17 @@ export async function fetchChannelHistory(
   const hasReactionFilters = withReactions.length > 0 || withoutReactions.length > 0;
   const pageLimit = hasReactionFilters ? 200 : limit;
 
+  const historyPage = createHistoryPager(client);
   let cursorLatest = input.latest;
-  for (;;) {
-    const resp = await client.api("conversations.history", {
+  for (let page = 0; ; page++) {
+    const params = {
       channel: input.channelId,
       limit: pageLimit,
       latest: cursorLatest,
       oldest: input.oldest,
       include_all_metadata: input.includeReactions || hasReactionFilters ? true : undefined,
-    });
+    };
+    const resp = await historyPage(params, page);
     const messages = asArray(resp.messages);
     if (messages.length === 0) {
       break;

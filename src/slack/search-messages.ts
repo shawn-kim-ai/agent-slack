@@ -1,6 +1,7 @@
 import type { SlackApiClient, SlackAuth } from "./client.ts";
 import type { CompactSlackMessage, SlackFileSummary, SlackMessageSummary } from "./messages.ts";
 import { fetchMessage, toCompactMessage } from "./messages.ts";
+import { createHistoryPager } from "./history-pages.ts";
 import { resolveChannelId } from "./channels.ts";
 import { ensureDownloadsDir } from "../lib/tmp-paths.ts";
 import { type DownloadResult, tryDownloadSlackFile, writeDownloadErrorFile } from "./files.ts";
@@ -175,20 +176,17 @@ export async function searchMessagesInChannelsFallback(
   const results: SearchCompactMessage[] = [];
   let fetchedAnyPage = false;
 
+  const historyPage = createHistoryPager(client);
+
   channelLoop: for (const channelId of channelIds) {
     let cursor: string | undefined;
     const seenCursors = new Set<string>();
     // Pages are newest-first, so --before must not download all newer history. The date checks below still decide.
     let latest = beforeSec === null ? undefined : `${beforeSec + 1}.000000`;
-    for (;;) {
+    for (let page = 0; ; ) {
       let resp: Record<string, unknown>;
       try {
-        resp = await client.api("conversations.history", {
-          channel: channelId,
-          limit: 200,
-          cursor,
-          latest,
-        });
+        resp = await historyPage({ channel: channelId, limit: 200, cursor, latest }, page);
       } catch (error) {
         if (latest && String(error).includes("invalid_ts_latest")) {
           latest = undefined;
@@ -204,6 +202,7 @@ export async function searchMessagesInChannelsFallback(
         break channelLoop;
       }
       fetchedAnyPage = true;
+      page++;
       const messages = isRecord(resp) ? asArray(resp.messages).filter(isRecord) : [];
       const responseMetadata = isRecord(resp.response_metadata) ? resp.response_metadata : null;
       const nextCursor = responseMetadata
