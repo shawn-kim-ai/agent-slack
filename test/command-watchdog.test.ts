@@ -2,6 +2,22 @@ import { describe, expect, test } from "bun:test";
 import { shouldStartCommandWatchdog } from "../src/cli/command-watchdog.ts";
 
 describe("shouldStartCommandWatchdog", () => {
+  test("allows time for interactive compose but guards CI direct sends", () => {
+    for (const platform of ["darwin", "linux", "win32"] as const) {
+      for (const args of [
+        ["message", "compose"],
+        ["--safe-mode", "message", "compose"],
+        ["message", "--safe-mode", "compose"],
+      ]) {
+        expect(shouldStartCommandWatchdog(args, platform, false)).toBe(false);
+        expect(shouldStartCommandWatchdog(args, platform, true)).toBe(true);
+      }
+      expect(shouldStartCommandWatchdog(["message", "send", "compose"], platform, false)).toBe(
+        true,
+      );
+    }
+  });
+
   test("guards regular commands", () => {
     expect(shouldStartCommandWatchdog(["message", "send", "#general", "hi"])).toBe(true);
     expect(
