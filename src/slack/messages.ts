@@ -40,27 +40,38 @@ export async function fetchMessage(
   client: SlackApiClient,
   input: { ref: SlackMessageRef; includeReactions?: boolean },
 ): Promise<SlackMessageSummary> {
-  const history = await client.api("conversations.history", {
-    channel: input.ref.channel_id,
-    latest: input.ref.message_ts,
-    inclusive: true,
-    limit: 5,
-    include_all_metadata: input.includeReactions ? true : undefined,
-  });
-  const historyMessages = asArray(history.messages);
-  let msg = historyMessages.find(
-    (m): m is Record<string, unknown> => isRecord(m) && getString(m.ts) === input.ref.message_ts,
-  );
+  const { thread_ts_hint: threadTs, message_ts: targetTs, channel_id: channelId } = input.ref;
+  const inThread = threadTs
+    ? { channelId, threadTs, targetTs, includeReactions: input.includeReactions }
+    : undefined;
+
+  // A hint that differs from the ts means a reply, which channel history does not list.
+  let msg =
+    inThread && threadTs !== targetTs
+      ? await requestReply(client, inThread).catch(() => undefined)
+      : undefined;
+  // History's copy of a broadcast reply is only a reference to it, so keep that copy.
+  if (msg?.subtype === "thread_broadcast") {
+    msg = undefined;
+  }
+
+  if (!msg) {
+    const history = await client.api("conversations.history", {
+      channel: channelId,
+      latest: targetTs,
+      inclusive: true,
+      limit: 5,
+      include_all_metadata: input.includeReactions ? true : undefined,
+    });
+    msg = asArray(history.messages).find(
+      (m): m is Record<string, unknown> => isRecord(m) && getString(m.ts) === targetTs,
+    );
+  }
 
   // Thread replies are not guaranteed to appear in channel history. If the URL
   // includes ?thread_ts=..., scan the thread directly.
-  if (!msg && input.ref.thread_ts_hint) {
-    msg = await findMessageInThread(client, {
-      channelId: input.ref.channel_id,
-      threadTs: input.ref.thread_ts_hint,
-      targetTs: input.ref.message_ts,
-      includeReactions: input.includeReactions,
-    });
+  if (!msg && inThread) {
+    msg = await findMessageInThread(client, inThread);
   }
 
   // Fallback: if the message_ts is actually the thread root, replies can still
@@ -112,30 +123,42 @@ export async function fetchMessage(
   };
 }
 
+type ThreadTarget = {
+  channelId: string;
+  threadTs: string;
+  targetTs: string;
+  includeReactions?: boolean;
+};
+
+// Ask for just this reply (Slack may add the root).
+async function requestReply(
+  client: SlackApiClient,
+  input: ThreadTarget,
+): Promise<Record<string, unknown> | undefined> {
+  const resp = await client.api("conversations.replies", {
+    channel: input.channelId,
+    ts: input.threadTs,
+    oldest: input.targetTs,
+    latest: input.targetTs,
+    inclusive: true,
+    limit: 5,
+    include_all_metadata: input.includeReactions ? true : undefined,
+  });
+  return asArray(resp.messages).find(
+    (m): m is Record<string, unknown> => isRecord(m) && getString(m.ts) === input.targetTs,
+  );
+}
+
 async function findMessageInThread(
   client: SlackApiClient,
-  input: {
-    channelId: string;
-    threadTs: string;
-    targetTs: string;
-    includeReactions?: boolean;
-  },
+  input: ThreadTarget,
 ): Promise<Record<string, unknown> | undefined> {
   const isTarget = (m: unknown): m is Record<string, unknown> =>
     isRecord(m) && getString(m.ts) === input.targetTs;
 
-  // Ask for just this reply (Slack may add the root); the full scan below stays as the fallback.
+  // The full scan below stays as the fallback.
   try {
-    const resp = await client.api("conversations.replies", {
-      channel: input.channelId,
-      ts: input.threadTs,
-      oldest: input.targetTs,
-      latest: input.targetTs,
-      inclusive: true,
-      limit: 5,
-      include_all_metadata: input.includeReactions ? true : undefined,
-    });
-    const found = asArray(resp.messages).find(isTarget);
+    const found = await requestReply(client, input);
     if (found) {
       return found;
     }

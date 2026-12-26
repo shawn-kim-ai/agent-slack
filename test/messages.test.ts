@@ -51,12 +51,14 @@ describe("fetchMessage on a thread reply", () => {
   const root = { ts: "1.000001", text: "root" };
   const reply = { ts: "3.000003", thread_ts: "1.000001", text: "reply" };
 
-  async function run(probe: () => unknown) {
+  async function run(probe: () => unknown, history: unknown[] = []) {
     const replies: Record<string, unknown>[] = [];
+    const methods: string[] = [];
     const client = {
       api: async (method: string, params: Record<string, unknown>) => {
+        methods.push(method.replace("conversations.", ""));
         if (method === "conversations.history") {
-          return { messages: [] };
+          return { messages: history };
         }
         replies.push(params);
         if (params.oldest) {
@@ -68,13 +70,13 @@ describe("fetchMessage on a thread reply", () => {
       },
     };
     const msg = await fetchMessage(client as never, { ref });
-    return { text: msg.text, replies };
+    return { text: msg.text, replies, methods };
   }
 
-  test("asks for that reply only", async () => {
-    const { text, replies } = await run(() => ({ messages: [root, reply] }));
+  test("asks for that reply only, without reading channel history", async () => {
+    const { text, replies, methods } = await run(() => ({ messages: [root, reply] }));
     expect(text).toBe("reply");
-    expect(replies).toHaveLength(1);
+    expect(methods).toEqual(["replies"]);
     expect(replies[0]).toMatchObject({
       oldest: "3.000003",
       latest: "3.000003",
@@ -83,29 +85,41 @@ describe("fetchMessage on a thread reply", () => {
     });
   });
 
-  test("scans the thread when the narrow request misses or is refused", async () => {
-    const refused = () => {
-      throw Object.assign(new Error("invalid_arguments"), {
-        data: { ok: false, error: "invalid_arguments" },
-      });
-    };
+  const refused = () => {
+    throw Object.assign(new Error("invalid_arguments"), {
+      data: { ok: false, error: "invalid_arguments" },
+    });
+  };
+
+  test("reads history, then the thread, when the first request misses or is refused", async () => {
     for (const probe of [() => ({ messages: [root] }), refused]) {
-      const { text, replies } = await run(probe);
+      const { text, methods } = await run(probe);
       expect(text).toBe("reply");
-      expect(replies).toHaveLength(3);
+      expect(methods).toEqual(["replies", "history", "replies", "replies", "replies"]);
     }
   });
 
-  test("does not scan after a rate limit or a network error", async () => {
+  test("takes a broadcast reply from channel history", async () => {
+    const broadcast = { ...reply, subtype: "thread_broadcast" };
+    const { text, methods } = await run(
+      () => ({ messages: [root, { ...broadcast, text: "full reply" }] }),
+      [broadcast],
+    );
+    expect(text).toBe("reply");
+    expect(methods).toEqual(["replies", "history"]);
+  });
+
+  test("does not scan after a repeated rate limit or network error", async () => {
     for (const error of [
       new Error("socket closed"),
       Object.assign(new Error("ratelimited"), { data: { ok: false, error: "ratelimited" } }),
     ]) {
-      await expect(
-        run(() => {
-          throw error;
-        }),
-      ).rejects.toBe(error);
+      const probe = () => {
+        throw error;
+      };
+      await expect(run(probe)).rejects.toBe(error);
+      // Channel history still answers when only the first request fails.
+      expect((await run(probe, [reply])).methods).toEqual(["replies", "history"]);
     }
   });
 });
