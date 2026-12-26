@@ -59,7 +59,11 @@ describe("parallel file downloads", () => {
 
   afterEach(async () => {
     globalThis.fetch = originalFetch;
-    process.env.XDG_RUNTIME_DIR = originalXdg;
+    if (originalXdg === undefined) {
+      delete process.env.XDG_RUNTIME_DIR;
+    } else {
+      process.env.XDG_RUNTIME_DIR = originalXdg;
+    }
     await rm(tempDir, { recursive: true, force: true });
   });
 
