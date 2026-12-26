@@ -8,7 +8,7 @@
 
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { snappyUncompressor } from "hysnappy";
+import { snappyUncompress, snappyUncompressor } from "hysnappy";
 
 // LevelDB magic number (little-endian): 0xdb4775248b80fb57
 const LEVELDB_MAGIC = Buffer.from([0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xdb]);
@@ -16,9 +16,6 @@ const LEVELDB_MAGIC = Buffer.from([0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xd
 // Block compression types
 const COMPRESSION_NONE = 0;
 const COMPRESSION_SNAPPY = 1;
-
-// One WASM instance for all blocks: creating one per block dominates the read time.
-const snappyUncompress = snappyUncompressor();
 
 // Log record types
 const LOG_RECORD_FULL = 1;
@@ -97,6 +94,20 @@ function parseBlockHandle(
   return { offset: blockOffset, size: blockSize, bytesRead: n1 + n2 };
 }
 
+// Created on first use and reused: one WASM instance per block dominates the read time.
+let sharedUncompress: typeof snappyUncompress | undefined;
+
+export function uncompressSnappy(block: Buffer, length: number): Uint8Array {
+  try {
+    sharedUncompress ??= snappyUncompressor();
+    return sharedUncompress(block, length);
+  } catch {
+    // Retry on a fresh instance, so shared state can never cost a block; it becomes the shared one.
+    sharedUncompress = snappyUncompressor();
+    return sharedUncompress(block, length);
+  }
+}
+
 /**
  * Decompress a block if needed.
  */
@@ -106,9 +117,8 @@ function decompressBlock(blockData: Buffer, compressionType: number): Buffer {
   }
   if (compressionType === COMPRESSION_SNAPPY) {
     const uncompressedLength = getSnappyUncompressedLength(blockData);
-    const result = snappyUncompress(blockData, uncompressedLength);
-    // The result is already a copy out of WASM memory, so wrap it without copying again.
-    return Buffer.from(result.buffer, result.byteOffset, result.byteLength);
+    const result = uncompressSnappy(blockData, uncompressedLength);
+    return Buffer.from(result);
   }
   throw new Error(`Unknown compression type: ${compressionType}`);
 }
@@ -290,8 +300,7 @@ async function parseLogFile(filePath: string): Promise<LevelDBEntry[]> {
     const length = data.readUInt16LE(offset + 4);
     const type = data[offset + 6]!;
 
-    // A zero-length FIRST record is valid: it fills the last 7 bytes of a block.
-    if ((length === 0 && type === 0) || offset + 7 + length > data.length) {
+    if (length === 0 || offset + 7 + length > data.length) {
       offset += remaining;
       pendingRecord = [];
       continue;

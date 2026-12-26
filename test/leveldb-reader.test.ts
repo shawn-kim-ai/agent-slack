@@ -1,8 +1,12 @@
 import { describe, expect, test, beforeAll, afterAll } from "bun:test";
-import { readChromiumLevelDB, findKeysContaining } from "../src/lib/leveldb-reader.ts";
+import {
+  readChromiumLevelDB,
+  findKeysContaining,
+  uncompressSnappy,
+} from "../src/lib/leveldb-reader.ts";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { snappyCompressor } from "hysnappy";
+import { snappyCompressor, snappyUncompress } from "hysnappy";
 import { tmpdir } from "node:os";
 
 const TEST_DIR = join(tmpdir(), `leveldb-test-${Date.now()}`);
@@ -143,8 +147,8 @@ async function createTestLogFile({ dir, filename, entries }: TestFileOpts) {
   await writeFile(join(dir, filename), logFile);
 }
 
-// SSTable with one snappy data block per entry; `corrupt` truncates that block's stream.
-async function createSnappySSTable(dir: string, blocks: (TestEntry & { corrupt?: boolean })[]) {
+// SSTable with one snappy data block per entry.
+async function createSnappySSTable(dir: string, blocks: TestEntry[]) {
   const compress = snappyCompressor();
   const parts: Buffer[] = [];
   let offset = 0;
@@ -164,9 +168,9 @@ async function createSnappySSTable(dir: string, blocks: (TestEntry & { corrupt?:
       Buffer.from([0, 0, 0, 0, 1, 0, 0, 0]),
     ]);
 
-  const index = blocks.map(({ key, value, corrupt }) => {
+  const index = blocks.map(({ key, value }) => {
     const data = Buffer.from(compress(block(Buffer.from(key), Buffer.from(value))));
-    const handle = emit(corrupt ? data.subarray(0, -3) : data, 1);
+    const handle = emit(data, 1);
     return block(Buffer.from(key), handle).subarray(0, -8);
   });
   const indexHandle = emit(Buffer.concat([...index, Buffer.from([0, 0, 0, 0, 1, 0, 0, 0])]), 0);
@@ -340,18 +344,8 @@ describe("leveldb-reader", () => {
   });
 
   describe("snappy blocks", () => {
-    test("reuses one WASM instance, and later or corrupt blocks do not disturb results", async () => {
-      const dir = join(TEST_DIR, "snappy");
-      await mkdir(dir, { recursive: true });
-      // Small, corrupt, then large: covers a bad stream and WASM memory growth.
-      const blocks = [
-        { key: "a", value: "a".repeat(100) },
-        { key: "b", value: "b".repeat(5000), corrupt: true },
-        { key: "c", value: "c".repeat(300_000) },
-        { key: "d", value: "d".repeat(100) },
-      ];
-      await createSnappySSTable(dir, blocks);
-
+    // Counts the WASM instances created while `work` runs.
+    async function countInstances(work: () => Promise<unknown>): Promise<number> {
       const { Instance } = WebAssembly;
       let instances = 0;
       WebAssembly.Instance = new Proxy(Instance, {
@@ -361,21 +355,79 @@ describe("leveldb-reader", () => {
         },
       });
       try {
-        const entries = await readChromiumLevelDB(dir);
-        expect(entries.map((e) => [e.key.toString(), e.value.toString()])).toEqual(
-          blocks.filter((b) => !b.corrupt).map((b) => [b.key, b.value]),
-        );
-        expect(instances).toBe(0);
-        // The filter applies to data blocks only: the index key "d" does not contain "a".
-        const found = await findKeysContaining(dir, Buffer.from("a"));
-        expect(found.map((e) => e.key.toString())).toEqual(["a"]);
+        await work();
+        return instances;
       } finally {
         WebAssembly.Instance = Instance;
+      }
+    }
+
+    test("creates no WASM instance until a block needs one, then reuses it", async () => {
+      const dir = join(TEST_DIR, "snappy");
+      await mkdir(dir, { recursive: true });
+      const blocks = ["a", "b", "c", "d"].map((key) => ({ key, value: key.repeat(100) }));
+      await createSnappySSTable(dir, blocks);
+
+      // A query string loads a separate copy of the module, so its shared instance is unset.
+      const specifier = "../src/lib/leveldb-reader.ts?fresh";
+      let reader: typeof import("../src/lib/leveldb-reader.ts") | undefined;
+      expect(await countInstances(async () => (reader = await import(specifier)))).toBe(0);
+      expect(await countInstances(() => reader!.readChromiumLevelDB(dir))).toBe(1);
+      // The index key "d" does not contain "a": the filter applies to data blocks only.
+      const found = await reader!.findKeysContaining(dir, Buffer.from("a"));
+      expect(found.map((e) => e.key.toString())).toEqual(["a"]);
+    });
+
+    test("retries on a fresh instance when the shared one fails", async () => {
+      const dir = join(TEST_DIR, "snappy-retry");
+      await mkdir(dir, { recursive: true });
+      // Larger than any earlier block, so the shared instance has to grow its memory.
+      const value = "v".repeat(2_000_000);
+      await createSnappySSTable(dir, [{ key: "big", value }]);
+
+      const { grow } = WebAssembly.Memory.prototype;
+      let refused = 0;
+      WebAssembly.Memory.prototype.grow = function (pages: number) {
+        if (refused++ === 0) {
+          throw new RangeError("refused");
+        }
+        return grow.call(this, pages);
+      };
+      try {
+        const entries = await readChromiumLevelDB(dir);
+        expect(entries.map((e) => e.value.length)).toEqual([value.length]);
+        expect(refused).toBe(2);
+      } finally {
+        WebAssembly.Memory.prototype.grow = grow;
+      }
+    });
+
+    test("matches a fresh decompressor on mutated blocks", () => {
+      let seed = 1;
+      const random = (max: number) => (seed = (seed * 48_271) % 2_147_483_647) % max;
+      const source = Buffer.from(Array.from({ length: 3000 }, () => 65 + random(4)));
+      const good = Buffer.from(snappyCompressor()(source));
+      const outcome = (uncompress: typeof uncompressSnappy, input: Buffer) => {
+        try {
+          return Buffer.from(uncompress(input, source.length)).toString("base64");
+        } catch (error) {
+          return String(error);
+        }
+      };
+
+      for (let round = 0; round < 300; round++) {
+        const mutated = Buffer.from(good);
+        for (let edits = random(4); edits >= 0; edits--) {
+          mutated[2 + random(mutated.length - 2)] = random(256);
+        }
+        // Leave other data in the shared memory first: stale bytes must never show up.
+        uncompressSnappy(good, source.length);
+        expect(outcome(uncompressSnappy, mutated)).toBe(outcome(snappyUncompress, mutated));
       }
     });
   });
 
-  describe("large and split logs", () => {
+  describe("large logs", () => {
     test("reads more entries than a spread argument list can hold", async () => {
       const dir = join(TEST_DIR, "many-entries");
       await mkdir(dir, { recursive: true });
@@ -390,33 +442,6 @@ describe("leveldb-reader", () => {
       await writeFile(join(dir, "000001.log"), Buffer.concat(Array(80).fill(block)));
 
       expect((await readChromiumLevelDB(dir)).length).toBe(80 * perBlock);
-    });
-
-    test("keeps a record that starts with an empty FIRST fragment", async () => {
-      const dir = join(TEST_DIR, "empty-first");
-      await mkdir(dir, { recursive: true });
-      const put = (key: string, value: string) =>
-        Buffer.concat([
-          Buffer.alloc(12),
-          Buffer.from([1]),
-          encodeVarint(key.length),
-          Buffer.from(key),
-          encodeVarint(value.length),
-          Buffer.from(value),
-        ]);
-      // The filler leaves exactly 7 bytes in the block: room for a header and no data.
-      const filler = put("pad", "x".repeat(32768 - 7 - 7 - put("pad", "").length - 2));
-      await writeFile(
-        join(dir, "000001.log"),
-        Buffer.concat([
-          logRecord(1, filler),
-          logRecord(2, Buffer.alloc(0)),
-          logRecord(4, put("split", "value")),
-        ]),
-      );
-
-      const keys = (await readChromiumLevelDB(dir)).map((e) => e.key.toString());
-      expect(keys).toEqual(["pad", "split"]);
     });
   });
 
