@@ -1,5 +1,6 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { join } from "node:path";
 import { parseInlineElements } from "../src/slack/rich-text.ts";
 
 const ATOMS = ["<", "<", ">", "|", "`", "*", "_", "~", ":", "[", "](", ")", "@", "#", "!", " "];
@@ -23,21 +24,9 @@ describe("parseInlineElements with unclosed <", () => {
     );
   });
 
-  // Counted, not timed: one match that covers the input means one start position was tried.
   test("tries one start position for 40,000 characters of <", () => {
-    const text = "<".repeat(40_000);
-    const exec = spyOn(RegExp.prototype, "exec");
-    try {
-      expect(parseInlineElements(text)).toEqual([{ type: "text", text }]);
-      const scans = exec.mock.results
-        .map((result) => result.value as RegExpExecArray | null)
-        .filter((match) => match?.input.startsWith(text) !== false);
-      expect(scans.map((match) => match && [match.index, match[0].length])).toEqual([
-        [0, text.length + 1],
-        null,
-      ]);
-    } finally {
-      exec.mockRestore();
-    }
+    const run = Bun.spawnSync([process.execPath, join(import.meta.dir, "fixtures/angle-scan.ts")]);
+    expect(run.stderr.toString()).toBe("");
+    expect(run.exitCode).toBe(0);
   });
 });
