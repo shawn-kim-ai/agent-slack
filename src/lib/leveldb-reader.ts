@@ -283,7 +283,9 @@ async function parseLogFile(filePath: string): Promise<LevelDBEntry[]> {
     const length = data.readUInt16LE(offset + 4);
     const type = data[offset + 6]!;
 
-    if (length === 0 || offset + 7 + length > data.length) {
+    // A zero-length FIRST record is valid: it fills the last 7 bytes of a block.
+    const isEmpty = length === 0 && type !== LOG_RECORD_FIRST;
+    if (isEmpty || offset + 7 + length > data.length) {
       offset += remaining;
       pendingRecord = [];
       continue;
