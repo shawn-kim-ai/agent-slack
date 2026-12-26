@@ -16,7 +16,11 @@ import {
   sealWindowsDpapiCredentials,
   type DpapiStoreOps,
 } from "../src/auth/store.ts";
-import { dpapiProtect, dpapiUnprotect } from "../src/auth/windows-dpapi.ts";
+import {
+  DEFAULT_DPAPI_TIMEOUT_MS,
+  dpapiProtect,
+  dpapiUnprotect,
+} from "../src/auth/windows-dpapi.ts";
 import type { Credentials } from "../src/auth/schema.ts";
 
 describe("Windows Firefox profile discovery", () => {
@@ -423,5 +427,7 @@ describe("Windows DPAPI batched credential store", () => {
       const hydrated = hydrateWindowsDpapiCredentials(sealed);
       expect(hydrated.workspaces).toEqual(sampleCreds.workspaces);
     },
+    // Allow four sequential PowerShell calls plus test overhead.
+    4 * DEFAULT_DPAPI_TIMEOUT_MS + 5_000,
   );
 });

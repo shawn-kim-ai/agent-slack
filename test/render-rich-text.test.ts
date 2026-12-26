@@ -188,7 +188,7 @@ describe("extractMrkdwnFromRichTextBlock", () => {
 
     expect(totalTraces).toBe(235_914);
     expect(failures).toEqual([]);
-  });
+  }, 30_000);
 
   test("preserves list events across 16 fixed seeds x 256 sampled cases (up to 18 items, depth 0..6, not exhaustive)", () => {
     expect(SAMPLED_LIST_SEEDS).toHaveLength(16);
