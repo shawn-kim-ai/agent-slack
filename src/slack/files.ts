@@ -1,7 +1,8 @@
-import { mkdir, writeFile } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
 import type { SlackAuth } from "./client.ts";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { getUserAgent } from "../lib/version.ts";
 
 export class SlackDownloadError extends Error {
@@ -74,18 +75,71 @@ export async function downloadSlackFile(input: {
       resp.status,
     );
   }
-  let arrayBuffer: ArrayBuffer;
-  try {
-    arrayBuffer = await resp.arrayBuffer();
-  } catch (err) {
-    throw new SlackDownloadError(
+  await saveBody(resp, path);
+  return path;
+}
+
+// Smaller bodies are buffered: faster than streaming, and the memory cost is bounded.
+const BUFFER_LIMIT = 10 * 1024 * 1024;
+
+const partFiles = new Set<string>();
+// The command watchdog calls process.exit(), which skips `finally` blocks.
+process.on("exit", () => {
+  for (const part of partFiles) {
+    rmSync(part, { force: true });
+  }
+});
+
+/** Writes to a temporary file first, so `path` only ever holds a complete download. */
+async function saveBody(resp: Response, path: string): Promise<void> {
+  const readError = (err: unknown) =>
+    new SlackDownloadError(
       `Failed to read download response body: ${err instanceof Error ? err.message : String(err)}`,
       resp.status,
     );
+  async function* chunks() {
+    try {
+      yield* resp.body ?? [];
+    } catch (err) {
+      throw readError(err);
+    }
   }
-  const buf = Buffer.from(arrayBuffer);
-  await writeFile(path, buf);
-  return path;
+
+  // Content-Length counts encoded bytes, so it says nothing about a decoded body.
+  const encoding = resp.headers.get("content-encoding");
+  const length =
+    !encoding || encoding === "identity" ? resp.headers.get("content-length") : undefined;
+
+  const part = join(dirname(path), `.${randomUUID()}.part`);
+  partFiles.add(part);
+  try {
+    let data: Buffer | AsyncIterable<Uint8Array> = chunks();
+    if (length && Number(length) <= BUFFER_LIMIT) {
+      try {
+        data = Buffer.from(await resp.arrayBuffer());
+      } catch (err) {
+        throw readError(err);
+      }
+    }
+    await writeFile(part, data, { flag: "wx" });
+    if (length) {
+      const { size } = await stat(part);
+      if (size !== Number(length)) {
+        throw readError(`expected ${length} bytes, got ${size}`);
+      }
+    }
+    try {
+      await rename(part, path);
+    } catch (err) {
+      // Windows can refuse to replace an open file; another download already finished it.
+      if (!existsSync(path)) {
+        throw err;
+      }
+    }
+  } finally {
+    await rm(part, { force: true });
+    partFiles.delete(part);
+  }
 }
 
 export async function tryDownloadSlackFile(

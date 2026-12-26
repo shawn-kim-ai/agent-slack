@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { SlackApiClient } from "../src/slack/client.ts";
@@ -329,5 +329,32 @@ describe("uploadLocalFilesToSlack", () => {
       uploadLocalFilesToSlack({ client, channelId: "C1", initialComment: "hi", filePaths: [a, b] }),
     ).rejects.toThrow(/getUploadURLExternal failed/);
     expect(completeCalls(calls)).toHaveLength(0);
+  });
+
+  test("sends a large file as a file-backed Blob with the same name and size", async () => {
+    const { client, calls } = createClient({
+      "files.getUploadURLExternal": {
+        ok: true,
+        upload_url: "https://upload.example/f",
+        file_id: "F1",
+      },
+    });
+    const filePath = join(tempDir, "big.bin");
+    const size = 10 * 1024 * 1024 + 1;
+    await writeFile(filePath, "");
+    await truncate(filePath, size);
+    const fetchMock = mockFetchOk();
+
+    await uploadFilesForDraft({ client, filePaths: [filePath] });
+
+    expect(calls[0]!.params).toEqual({ filename: "big.bin", length: size });
+    const [[, init]] = (fetchMock as unknown as { mock: { calls: [[string, RequestInit]] } }).mock
+      .calls;
+    expect(init.body).toBeInstanceOf(Blob);
+    expect((init.body as Blob).size).toBe(size);
+    expect(init.headers).toEqual({
+      "Content-Type": "application/octet-stream",
+      "Content-Length": String(size),
+    });
   });
 });

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { SlackDownloadError, downloadSlackFile, tryDownloadSlackFile } from "../src/slack/files.ts";
 import { downloadMessageFiles } from "../src/cli/message-file-downloads.ts";
@@ -139,15 +140,15 @@ describe("downloadSlackFile", () => {
   });
 
   test("throws SlackDownloadError when reading binary body fails", async () => {
-    mockFetchResponse({
-      ok: true,
-      status: 200,
-      headers: new Headers({ "content-type": "application/octet-stream" }),
-      text: async () => "",
-      arrayBuffer: async () => {
-        throw new TypeError("stream failed");
-      },
-    } as unknown as Response);
+    mockFetchResponse(
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.error(new TypeError("stream failed"));
+          },
+        }),
+      ),
+    );
 
     const err = await downloadSlackFile({
       auth: AUTH,
@@ -157,6 +158,58 @@ describe("downloadSlackFile", () => {
 
     expect(err).toBeInstanceOf(SlackDownloadError);
     expect((err as SlackDownloadError).message).toContain("Failed to read download response body");
+  });
+
+  test("leaves nothing behind when the body stops early", async () => {
+    let pulls = 0;
+    mockFetchResponse(
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            if (pulls++ === 0) {
+              controller.enqueue(new Uint8Array(1000));
+            } else {
+              controller.error(new TypeError("connection lost"));
+            }
+          },
+        }),
+      ),
+    );
+    await expect(
+      downloadSlackFile({ auth: AUTH, url: "https://files.slack.com/a.bin", destDir: tempDir }),
+    ).rejects.toThrow("Failed to read download response body: connection lost");
+    expect(await readdir(tempDir)).toEqual([]);
+  });
+
+  test("rejects a body shorter than Content-Length", async () => {
+    mockFetchResponse(new Response("abc", { headers: { "content-length": "100" } }));
+    await expect(
+      downloadSlackFile({ auth: AUTH, url: "https://files.slack.com/a.bin", destDir: tempDir }),
+    ).rejects.toThrow("expected 100 bytes, got 3");
+    expect(await readdir(tempDir)).toEqual([]);
+  });
+
+  test("publishes the final path only when the body is complete", async () => {
+    const path = join(tempDir, "a.bin");
+    let seenMidway: boolean | undefined;
+    let pulls = 0;
+    mockFetchResponse(
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            if (pulls++ === 0) {
+              controller.enqueue(new Uint8Array(1000));
+              return;
+            }
+            seenMidway = existsSync(path);
+            controller.close();
+          },
+        }),
+      ),
+    );
+    await downloadSlackFile({ auth: AUTH, url: "https://files.slack.com/a.bin", destDir: tempDir });
+    expect(seenMidway).toBe(false);
+    expect(await readdir(tempDir)).toEqual(["a.bin"]);
   });
 });
 
