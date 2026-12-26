@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
   fetchLaterItems,
   updateLaterMark,
@@ -451,5 +451,64 @@ describe("parseReminderDuration", () => {
     expect(() => parseReminderDuration("banana")).toThrow("Invalid duration");
     expect(() => parseReminderDuration("")).toThrow("Invalid duration");
     expect(() => parseReminderDuration("abc123")).toThrow("Invalid duration");
+  });
+});
+
+describe("fetchLaterItems channel names", () => {
+  function fakeClient(onInfo: (call: number) => void = () => {}) {
+    let infoCalls = 0;
+    const saved_items = Array.from({ length: 9 }, (_, i) => ({
+      item_id: `C${i % 3}`,
+      item_type: "message",
+      ts: `${i}.1`,
+      state: "in_progress",
+    }));
+    const client = {
+      api: async (method: string, params: Record<string, unknown> = {}) => {
+        if (method === "saved.list") {
+          return { saved_items };
+        }
+        if (method === "conversations.info") {
+          onInfo(++infoCalls);
+          return { channel: { name: `chan-${params.channel}` } };
+        }
+        return { messages: [] };
+      },
+    } as unknown as SlackApiClient;
+    return { client, infoCalls: () => infoCalls };
+  }
+
+  const unnamed = (result: Awaited<ReturnType<typeof fetchLaterItems>>) =>
+    result.items.filter((item) => !item.channel_name).length;
+
+  test("asks for each channel once", async () => {
+    const fake = fakeClient();
+    expect(unnamed(await fetchLaterItems(fake.client))).toBe(0);
+    expect(fake.infoCalls()).toBe(3);
+  });
+
+  test("lets the other items retry after a quick failure", async () => {
+    const fake = fakeClient((call) => {
+      if (call === 1) {
+        throw new Error("ratelimited");
+      }
+    });
+    expect(unnamed(await fetchLaterItems(fake.client))).toBe(1);
+  });
+
+  test("does not wait a second time after a slow failure", async () => {
+    let now = 0;
+    const clock = spyOn(Date, "now").mockImplementation(() => now);
+    const fake = fakeClient(() => {
+      // Fails after the other items have started waiting on the shared call.
+      queueMicrotask(() => (now = 20_000));
+      throw new Error("timed out");
+    });
+    try {
+      expect(unnamed(await fetchLaterItems(fake.client))).toBe(9);
+      expect(fake.infoCalls()).toBe(3);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });

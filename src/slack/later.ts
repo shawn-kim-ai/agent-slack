@@ -100,6 +100,25 @@ export async function fetchLaterItems(
   // Limit results
   filtered = filtered.slice(0, limit);
 
+  const fetchInfo = (channel: string) => client.api("conversations.info", { channel });
+  const sharedInfo = new Map<string, ReturnType<typeof fetchInfo>>();
+  const channelInfo = (channel: string) => {
+    const shared = sharedInfo.get(channel);
+    if (!shared) {
+      const first = fetchInfo(channel);
+      sharedInfo.set(channel, first);
+      return first;
+    }
+    const started = Date.now();
+    // Each item keeps its own attempt after a quick failure; after a slow one, a second wait could outlast the command watchdog.
+    return shared.catch((error: unknown) => {
+      if (Date.now() - started > 5000) {
+        throw error;
+      }
+      return fetchInfo(channel);
+    });
+  };
+
   // Hydrate items in parallel
   result.items = await Promise.all(
     filtered.map(async (item) => {
@@ -114,9 +133,7 @@ export async function fetchLaterItems(
 
       // Resolve channel name
       try {
-        const info = await client.api("conversations.info", {
-          channel: channelId,
-        });
+        const info = await channelInfo(channelId);
         const ch = isRecord(info.channel) ? info.channel : null;
         if (ch) {
           channelName = getString(ch.name) ?? getString(ch.name_normalized) ?? undefined;
