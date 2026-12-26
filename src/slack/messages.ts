@@ -292,8 +292,18 @@ export function passesReactionNameFilters(
 
 export async function fetchThread(
   client: SlackApiClient,
-  input: { channelId: string; threadTs: string; includeReactions?: boolean },
+  input: {
+    channelId: string;
+    threadTs: string;
+    includeReactions?: boolean;
+    oldest?: string;
+    latest?: string;
+  },
 ): Promise<SlackMessageSummary[]> {
+  // Slack does not say whether the root obeys the range, so filter here too. Bounds are exclusive.
+  // A non-numeric bound is left for Slack to judge.
+  const after = Number(input.oldest || NaN);
+  const before = Number(input.latest || NaN);
   const out: SlackMessageSummary[] = [];
   let cursor: string | undefined;
 
@@ -303,11 +313,17 @@ export async function fetchThread(
       ts: input.threadTs,
       limit: 200,
       cursor,
+      oldest: input.oldest || undefined,
+      latest: input.latest || undefined,
       include_all_metadata: input.includeReactions ? true : undefined,
     });
     const messages = asArray(resp.messages);
     for (const m of messages) {
       if (!isRecord(m)) {
+        continue;
+      }
+      const ts = Number(getString(m.ts));
+      if (ts <= after || ts >= before) {
         continue;
       }
       const files = asArray(m.files)

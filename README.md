@@ -209,6 +209,10 @@ agent-slack message get "https://workspace.slack.com/archives/C123/p170000000000
 # Full thread for a message
 agent-slack message list "https://workspace.slack.com/archives/C123/p1700000000000000"
 
+# Only the replies after the last ts you saw. --oldest and --latest are exclusive, and a
+# thread root outside the range is left out, as in channel history. Prints {} if nothing matches.
+agent-slack message list "#general" --thread-ts "1770165109.000001" --oldest "1770165200.000001"
+
 # Recent channel messages (browse channel history)
 agent-slack message list "#general" --limit 20
 
