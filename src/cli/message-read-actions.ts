@@ -66,7 +66,6 @@ export async function handleMessageGet(input: {
           maxBodyChars,
           includeReactions,
           downloadedPaths,
-          download,
         });
         return pruneEmpty({
           message,
@@ -116,7 +115,6 @@ export async function handleMessageGet(input: {
         maxBodyChars,
         includeReactions,
         downloadedPaths,
-        download,
       });
       return pruneEmpty({
         message,
@@ -187,9 +185,7 @@ export async function handleMessageList(input: {
             : new Map();
         return pruneEmpty({
           messages: threadMessages
-            .map((m) =>
-              toCompactMessage(m, { maxBodyChars, includeReactions, downloadedPaths, download }),
-            )
+            .map((m) => toCompactMessage(m, { maxBodyChars, includeReactions, downloadedPaths }))
             .map(toThreadListMessage),
           referenced_users: toReferencedUsers(referencedUserIds, usersById),
         }) as Record<string, unknown>;
@@ -247,7 +243,7 @@ export async function handleMessageList(input: {
         return pruneEmpty({
           channel_id: channelId,
           messages: channelMessages.map((m) =>
-            toCompactMessage(m, { maxBodyChars, includeReactions, downloadedPaths, download }),
+            toCompactMessage(m, { maxBodyChars, includeReactions, downloadedPaths }),
           ),
           referenced_users: toReferencedUsers(referencedUserIds, usersById),
         }) as Record<string, unknown>;
@@ -300,9 +296,7 @@ export async function handleMessageList(input: {
           : new Map();
       return pruneEmpty({
         messages: threadMessages
-          .map((m) =>
-            toCompactMessage(m, { maxBodyChars, includeReactions, downloadedPaths, download }),
-          )
+          .map((m) => toCompactMessage(m, { maxBodyChars, includeReactions, downloadedPaths }))
           .map(toThreadListMessage),
         referenced_users: toReferencedUsers(referencedUserIds, usersById),
       }) as Record<string, unknown>;

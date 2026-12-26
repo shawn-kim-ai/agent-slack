@@ -3,7 +3,7 @@ import type { CompactSlackMessage, SlackFileSummary, SlackMessageSummary } from 
 import { fetchMessage, toCompactMessage } from "./messages.ts";
 import { resolveChannelId } from "./channels.ts";
 import { ensureDownloadsDir } from "../lib/tmp-paths.ts";
-import { type DownloadResult, tryDownloadSlackFile, writeDownloadErrorFile } from "./files.ts";
+import { type ListedFile, tryDownloadSlackFile, writeDownloadErrorFile } from "./files.ts";
 import { renderSlackMessageContent } from "./render.ts";
 import { parseSlackMessageUrl } from "./url.ts";
 import { inferExt } from "./search-file-ext.ts";
@@ -69,7 +69,7 @@ export async function searchMessagesViaSearchApi(
     }
   }
 
-  const downloadedPaths: Record<string, DownloadResult> = {};
+  const downloadedPaths: Record<string, ListedFile> = {};
   const downloadsDir = input.download ? await ensureDownloadsDir() : null;
   const urlFiles = new Map<string, SlackFileSummary>();
   const resolvedMessages: SlackMessageSummary[] = [];
@@ -118,7 +118,6 @@ export async function searchMessagesViaSearchApi(
     const compact = toCompactMessage(full, {
       maxBodyChars: input.maxContentChars,
       downloadedPaths,
-      download: input.download,
     });
     resolvedMessages.push(full);
     out.push(toSearchCompactMessage(compact, ref.permalink));
@@ -172,7 +171,7 @@ export async function searchMessagesInChannelsFallback(
   const beforeSec = input.before ? dateToUnixSeconds(input.before, "end") : null;
 
   const downloadsDir = input.download ? await ensureDownloadsDir() : null;
-  const downloadedPaths: Record<string, DownloadResult> = {};
+  const downloadedPaths: Record<string, ListedFile> = {};
   const urlFiles = new Map<string, SlackFileSummary>();
   const matchedSummaries: SlackMessageSummary[] = [];
 
@@ -246,7 +245,6 @@ export async function searchMessagesInChannelsFallback(
         const compact = toCompactMessage(summary, {
           maxBodyChars: input.maxContentChars,
           downloadedPaths,
-          download: input.download,
         });
         matchedSummaries.push(summary);
         results.push(toSearchCompactMessage(compact));
@@ -337,9 +335,9 @@ async function downloadIfShown(input: {
   message: SlackMessageSummary;
   contentType: ContentType;
   urlFiles: Map<string, SlackFileSummary>;
-  downloadedPaths: Record<string, DownloadResult>;
+  downloadedPaths: Record<string, ListedFile>;
 }): Promise<boolean> {
-  const files = input.downloadsDir ? (input.message.files ?? []) : [];
+  const files = input.message.files ?? [];
   for (const f of files) {
     if (!input.urlFiles.has(f.id) && (f.url_private_download || f.url_private)) {
       input.urlFiles.set(f.id, f);
@@ -354,20 +352,24 @@ async function downloadIfShown(input: {
     if (input.downloadedPaths[id]) {
       continue;
     }
+    if (!input.downloadsDir) {
+      input.downloadedPaths[id] = { ok: true };
+      continue;
+    }
     const f = input.urlFiles.get(id)!;
     const url = (f.url_private_download || f.url_private)!;
     const ext = inferExt(f);
     const result = await tryDownloadSlackFile({
       auth: input.auth,
       url,
-      destDir: input.downloadsDir!,
+      destDir: input.downloadsDir,
       preferredName: `${f.id}${ext ? `.${ext}` : ""}`,
     });
     if (!result.ok) {
       input.downloadedPaths[f.id] = {
         ...result,
         path: await writeDownloadErrorFile({
-          destDir: input.downloadsDir!,
+          destDir: input.downloadsDir,
           fileId: f.id,
           error: result.error,
         }),

@@ -18,6 +18,9 @@ export type DownloadResult =
   | { ok: true; path: string }
   | { ok: false; error: string; httpStatus?: number; path?: string };
 
+/** An entry lists the file in output. Without downloads it has no path. */
+export type ListedFile = DownloadResult | { ok: true; path?: undefined };
+
 export async function downloadSlackFile(input: {
   auth: SlackAuth;
   url: string;

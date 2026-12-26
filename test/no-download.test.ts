@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { handleMessageGet, handleMessageList } from "../src/cli/message-read-actions.ts";
+import { downloadMessageFiles } from "../src/cli/message-file-downloads.ts";
 import { searchSlack } from "../src/slack/search.ts";
 
 const originalFetch = globalThis.fetch;
@@ -8,6 +9,7 @@ const FILES = [
     id: "F1",
     name: "clip.mp4",
     mimetype: "video/mp4",
+    filetype: "mp4",
     mode: "hosted",
     url_private_download: "https://files.slack.com/files/F1",
   },
@@ -15,6 +17,7 @@ const FILES = [
     id: "F2",
     name: "a.txt",
     mimetype: "text/plain",
+    filetype: "text",
     mode: "snippet",
     url_private_download: "https://files.slack.com/files/F2",
   },
@@ -64,6 +67,20 @@ describe("--no-download", () => {
     expect((list.messages as { files: unknown }[])[0]!.files).toEqual(LISTED);
     expect(methods).not.toContain("files.info");
     expect(fetched).not.toHaveBeenCalled();
+  });
+
+  test("a file is listed wherever it appears once any message had its URL", async () => {
+    const base = { channel_id: "C12345678", ts: "1.000001", text: "", markdown: "" };
+    const entries = await downloadMessageFiles({
+      auth: { auth_type: "standard", token: "xoxb-test" },
+      messages: [
+        { ...base, files: [{ id: "F1" }, { id: "F2" }] },
+        { ...base, files: [FILES[0]!] },
+      ],
+      download: false,
+    });
+
+    expect(Object.keys(entries)).toEqual(["F1"]);
   });
 
   test("search messages lists files, and file search is refused", async () => {

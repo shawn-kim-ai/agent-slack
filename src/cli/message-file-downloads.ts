@@ -3,6 +3,7 @@ import type { SlackMessageSummary } from "../slack/messages.ts";
 import { ensureDownloadsDir } from "../lib/tmp-paths.ts";
 import {
   type DownloadResult,
+  type ListedFile,
   SlackDownloadError,
   downloadSlackFile,
   tryDownloadSlackFile,
@@ -86,9 +87,15 @@ export async function downloadMessageFiles(input: {
   auth: SlackAuth;
   messages: SlackMessageSummary[];
   download?: boolean;
-}): Promise<Record<string, DownloadResult>> {
+}): Promise<Record<string, ListedFile>> {
   if (input.download === false) {
-    return {};
+    // List the files a download run would list: those with a URL.
+    return Object.fromEntries(
+      input.messages
+        .flatMap((m) => m.files ?? [])
+        .filter((f) => f.url_private_download || f.url_private)
+        .map((f) => [f.id, { ok: true }]),
+    );
   }
   const downloadedPaths: Record<string, DownloadResult> = {};
   const downloadsDir = await ensureDownloadsDir();

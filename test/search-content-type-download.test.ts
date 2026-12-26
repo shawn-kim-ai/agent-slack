@@ -78,27 +78,33 @@ describe("search messages downloads only for shown messages", () => {
 
   for (const path of ["history", "search API"]) {
     for (const { contentType, limit = 10, shown, fetched } of cases) {
-      test(`${path}, --content-type ${contentType}`, async () => {
-        const input = { auth: AUTH, limit, maxContentChars: 100, contentType, download: true };
-        const result =
-          path === "history"
-            ? await searchMessagesInChannelsFallback(client, {
-                ...input,
-                query: "hello",
-                channels: ["C00000001"],
-              })
-            : await searchMessagesViaSearchApi(client, {
-                ...input,
-                slack_query: "hello",
-                rawMatches: HISTORY.map((m) => ({ ts: m.ts, channel: { id: "C00000001" } })),
-              });
+      // --no-download must show the same messages and list the same files.
+      for (const download of [true, false]) {
+        const name = `${path}, --content-type ${contentType}${download ? "" : " --no-download"}`;
+        test(name, async () => {
+          const input = { auth: AUTH, limit, maxContentChars: 100, contentType, download };
+          const result =
+            path === "history"
+              ? await searchMessagesInChannelsFallback(client, {
+                  ...input,
+                  query: "hello",
+                  channels: ["C00000001"],
+                })
+              : await searchMessagesViaSearchApi(client, {
+                  ...input,
+                  slack_query: "hello",
+                  rawMatches: HISTORY.map((m) => ({ ts: m.ts, channel: { id: "C00000001" } })),
+                });
 
-        expect(result.messages.map((m) => m.ts)).toEqual(shown.map((i) => HISTORY[i]!.ts));
-        expect(result.messages.map((m) => m.files?.length ?? 0)).toEqual(
-          shown.map((i) => (i === 3 ? 0 : HISTORY[i]!.files.length)),
-        );
-        expect(downloads).toEqual(fetched);
-      });
+          expect(result.messages.map((m) => m.ts)).toEqual(shown.map((i) => HISTORY[i]!.ts));
+          expect(result.messages.map((m) => m.files?.length ?? 0)).toEqual(
+            shown.map((i) => (i === 3 ? 0 : HISTORY[i]!.files.length)),
+          );
+          expect(downloads).toEqual(download ? fetched : []);
+          const paths = result.messages.flatMap((m) => m.files ?? []).filter((f) => f.path);
+          expect(paths.length > 0).toBe(download && fetched.length > 0);
+        });
+      }
     }
   }
 
