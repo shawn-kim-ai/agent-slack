@@ -3,6 +3,7 @@ import type { SlackApiClient } from "./client.ts";
 import { slackMrkdwnToMarkdown } from "./mrkdwn.ts";
 import { asArray, getNumber, getString, isRecord } from "../lib/object-type-guards.ts";
 import { enrichFiles, toSlackFileSummary } from "./message-api-parsing.ts";
+import { createHistoryPager } from "./history-pages.ts";
 
 export type SlackFileSummary = {
   id: string;
@@ -38,29 +39,40 @@ export type SlackMessageSummary = {
 
 export async function fetchMessage(
   client: SlackApiClient,
-  input: { ref: SlackMessageRef; includeReactions?: boolean },
+  input: { ref: SlackMessageRef; includeReactions?: boolean; download?: boolean },
 ): Promise<SlackMessageSummary> {
-  const history = await client.api("conversations.history", {
-    channel: input.ref.channel_id,
-    latest: input.ref.message_ts,
-    inclusive: true,
-    limit: 5,
-    include_all_metadata: input.includeReactions ? true : undefined,
-  });
-  const historyMessages = asArray(history.messages);
-  let msg = historyMessages.find(
-    (m): m is Record<string, unknown> => isRecord(m) && getString(m.ts) === input.ref.message_ts,
-  );
+  const { thread_ts_hint: threadTs, message_ts: targetTs, channel_id: channelId } = input.ref;
+  const inThread = threadTs
+    ? { channelId, threadTs, targetTs, includeReactions: input.includeReactions }
+    : undefined;
+
+  // A hint that differs from the ts means a reply, which channel history does not list.
+  let msg =
+    inThread && threadTs !== targetTs
+      ? await requestReply(client, inThread).catch(() => undefined)
+      : undefined;
+  // History's copy of a broadcast reply is only a reference to it, so keep that copy.
+  if (msg?.subtype === "thread_broadcast") {
+    msg = undefined;
+  }
+
+  if (!msg) {
+    const history = await client.api("conversations.history", {
+      channel: channelId,
+      latest: targetTs,
+      inclusive: true,
+      limit: 5,
+      include_all_metadata: input.includeReactions ? true : undefined,
+    });
+    msg = asArray(history.messages).find(
+      (m): m is Record<string, unknown> => isRecord(m) && getString(m.ts) === targetTs,
+    );
+  }
 
   // Thread replies are not guaranteed to appear in channel history. If the URL
   // includes ?thread_ts=..., scan the thread directly.
-  if (!msg && input.ref.thread_ts_hint) {
-    msg = await findMessageInThread(client, {
-      channelId: input.ref.channel_id,
-      threadTs: input.ref.thread_ts_hint,
-      targetTs: input.ref.message_ts,
-      includeReactions: input.includeReactions,
-    });
+  if (!msg && inThread) {
+    msg = await findMessageInThread(client, inThread);
   }
 
   // Fallback: if the message_ts is actually the thread root, replies can still
@@ -89,7 +101,7 @@ export async function fetchMessage(
   const files = asArray(msg.files)
     .map((f) => toSlackFileSummary(f))
     .filter((f): f is SlackFileSummary => f !== null);
-  const enrichedFiles = files.length > 0 ? await enrichFiles(client, files) : undefined;
+  const enrichedFiles = files.length > 0 ? await enrichFiles(client, files, input) : undefined;
 
   const text = getString(msg.text) ?? "";
   const ts = getString(msg.ts) ?? input.ref.message_ts;
@@ -112,15 +124,52 @@ export async function fetchMessage(
   };
 }
 
+type ThreadTarget = {
+  channelId: string;
+  threadTs: string;
+  targetTs: string;
+  includeReactions?: boolean;
+};
+
+// Ask for just this reply (Slack may add the root).
+async function requestReply(
+  client: SlackApiClient,
+  input: ThreadTarget,
+): Promise<Record<string, unknown> | undefined> {
+  const resp = await client.api("conversations.replies", {
+    channel: input.channelId,
+    ts: input.threadTs,
+    oldest: input.targetTs,
+    latest: input.targetTs,
+    inclusive: true,
+    limit: 5,
+    include_all_metadata: input.includeReactions ? true : undefined,
+  });
+  return asArray(resp.messages).find(
+    (m): m is Record<string, unknown> => isRecord(m) && getString(m.ts) === input.targetTs,
+  );
+}
+
 async function findMessageInThread(
   client: SlackApiClient,
-  input: {
-    channelId: string;
-    threadTs: string;
-    targetTs: string;
-    includeReactions?: boolean;
-  },
+  input: ThreadTarget,
 ): Promise<Record<string, unknown> | undefined> {
+  const isTarget = (m: unknown): m is Record<string, unknown> =>
+    isRecord(m) && getString(m.ts) === input.targetTs;
+
+  // The full scan below stays as the fallback.
+  try {
+    const found = await requestReply(client, input);
+    if (found) {
+      return found;
+    }
+  } catch (err) {
+    // Scan only when Slack refused the request; rate limits and network errors surface as before.
+    if (!isRecord(err) || !isRecord(err.data) || err.data.error === "ratelimited") {
+      throw err;
+    }
+  }
+
   let cursor: string | undefined;
   for (;;) {
     const resp = await client.api("conversations.replies", {
@@ -131,9 +180,7 @@ async function findMessageInThread(
       include_all_metadata: input.includeReactions ? true : undefined,
     });
     const messages = asArray(resp.messages);
-    const found = messages.find(
-      (m): m is Record<string, unknown> => isRecord(m) && getString(m.ts) === input.targetTs,
-    );
+    const found = messages.find(isTarget);
     if (found) {
       return found;
     }
@@ -157,6 +204,7 @@ export async function fetchChannelHistory(
     includeReactions?: boolean;
     withReactions?: string[];
     withoutReactions?: string[];
+    download?: boolean;
   },
 ): Promise<SlackMessageSummary[]> {
   const raw = input.limit ?? 25;
@@ -167,15 +215,17 @@ export async function fetchChannelHistory(
   const hasReactionFilters = withReactions.length > 0 || withoutReactions.length > 0;
   const pageLimit = hasReactionFilters ? 200 : limit;
 
+  const historyPage = createHistoryPager(client);
   let cursorLatest = input.latest;
-  for (;;) {
-    const resp = await client.api("conversations.history", {
+  for (let page = 0; ; page++) {
+    const params = {
       channel: input.channelId,
       limit: pageLimit,
       latest: cursorLatest,
       oldest: input.oldest,
       include_all_metadata: input.includeReactions || hasReactionFilters ? true : undefined,
-    });
+    };
+    const resp = await historyPage(params, page);
     const messages = asArray(resp.messages);
     if (messages.length === 0) {
       break;
@@ -196,7 +246,7 @@ export async function fetchChannelHistory(
       const files = asArray(m.files)
         .map((f) => toSlackFileSummary(f))
         .filter((f): f is SlackFileSummary => f !== null);
-      const enrichedFiles = files.length > 0 ? await enrichFiles(client, files) : undefined;
+      const enrichedFiles = files.length > 0 ? await enrichFiles(client, files, input) : undefined;
 
       const text = getString(m.text) ?? "";
       out.push({
@@ -266,8 +316,19 @@ export function passesReactionNameFilters(
 
 export async function fetchThread(
   client: SlackApiClient,
-  input: { channelId: string; threadTs: string; includeReactions?: boolean },
+  input: {
+    channelId: string;
+    threadTs: string;
+    includeReactions?: boolean;
+    download?: boolean;
+    oldest?: string;
+    latest?: string;
+  },
 ): Promise<SlackMessageSummary[]> {
+  // Slack does not say whether the root obeys the range, so filter here too. Bounds are exclusive.
+  // A non-numeric bound is left for Slack to judge.
+  const after = Number(input.oldest || NaN);
+  const before = Number(input.latest || NaN);
   const out: SlackMessageSummary[] = [];
   let cursor: string | undefined;
 
@@ -277,6 +338,8 @@ export async function fetchThread(
       ts: input.threadTs,
       limit: 200,
       cursor,
+      oldest: input.oldest || undefined,
+      latest: input.latest || undefined,
       include_all_metadata: input.includeReactions ? true : undefined,
     });
     const messages = asArray(resp.messages);
@@ -284,10 +347,14 @@ export async function fetchThread(
       if (!isRecord(m)) {
         continue;
       }
+      const ts = Number(getString(m.ts));
+      if (ts <= after || ts >= before) {
+        continue;
+      }
       const files = asArray(m.files)
         .map((f) => toSlackFileSummary(f))
         .filter((f): f is SlackFileSummary => f !== null);
-      const enrichedFiles = files.length > 0 ? await enrichFiles(client, files) : undefined;
+      const enrichedFiles = files.length > 0 ? await enrichFiles(client, files, input) : undefined;
 
       const text = getString(m.text) ?? "";
       out.push({

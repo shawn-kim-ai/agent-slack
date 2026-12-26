@@ -27,10 +27,15 @@ export function toSlackFileSummary(value: unknown): SlackFileSummary | null {
 export async function enrichFiles(
   client: SlackApiClient,
   files: SlackFileSummary[],
+  options?: { download?: boolean },
 ): Promise<SlackFileSummary[]> {
   const out: SlackFileSummary[] = [];
   for (const f of files) {
-    if (f.mode === "snippet" || !f.url_private_download) {
+    // Snippet content is never printed, so ask only for what output and downloads need.
+    const incomplete =
+      f.mode === "snippet" &&
+      !(f.name && f.mimetype && (options?.download === false || f.filetype));
+    if (incomplete || !f.url_private_download) {
       try {
         const info = await client.api("files.info", { file: f.id });
         const file = isRecord(info.file) ? info.file : null;

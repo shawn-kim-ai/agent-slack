@@ -14,6 +14,7 @@ import { registerChannelCommand } from "./cli/channel-command.ts";
 import { registerWorkflowCommand } from "./cli/workflow-command.ts";
 import { registerApiCommand } from "./cli/api-command.ts";
 import { backgroundUpdateCheck, cleanupStaleBackupBinary } from "./lib/update.ts";
+import { setDownloadDeadline } from "./slack/files.ts";
 
 const program = new Command();
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
@@ -42,6 +43,8 @@ function startCommandWatchdog(args: string[]): void {
     process.exit(124);
   }, timeoutMs);
   (timer as { unref?: () => void }).unref?.();
+  // Leave up to 3s (less for short timeouts) to print what was read.
+  setDownloadDeadline(timeoutMs - Math.min(3000, timeoutMs / 5));
 }
 
 program
@@ -70,6 +73,11 @@ registerChannelCommand({ program, ctx });
 registerWorkflowCommand({ program, ctx });
 registerApiCommand({ program, ctx });
 
+// A hook rather than parseAsync, which would change how a failing command is reported.
+const commandDone = new Promise<void>((resolve) => {
+  program.hook("postAction", () => resolve());
+});
+
 program.parse(process.argv);
 if (!process.argv.slice(2).length) {
   program.outputHelp();
@@ -79,5 +87,5 @@ if (!process.argv.slice(2).length) {
 // Skip for the update command itself to avoid duplicate output.
 const [subcommand] = process.argv.slice(2);
 if (subcommand && subcommand !== "update") {
-  backgroundUpdateCheck();
+  backgroundUpdateCheck(commandDone);
 }

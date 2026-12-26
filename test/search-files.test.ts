@@ -23,6 +23,16 @@ function setFetchSequence(responses: Response[]) {
   return mocked;
 }
 
+// Downloads overlap, so reply by URL, not by arrival order.
+function mockDownloadsWithF1Missing() {
+  globalThis.fetch = (async (url: string) =>
+    url.endsWith("/F1")
+      ? new Response(null, { status: 404 })
+      : new Response("ok", {
+          headers: { "content-type": "text/plain" },
+        })) as unknown as typeof fetch;
+}
+
 describe("searchFilesViaSearchApi", () => {
   let tempDir: string;
 
@@ -38,13 +48,7 @@ describe("searchFilesViaSearchApi", () => {
 
   test("skips failed downloads and keeps later successful matches", async () => {
     process.env.XDG_RUNTIME_DIR = tempDir;
-    setFetchSequence([
-      new Response(null, { status: 404 }),
-      new Response("ok", {
-        status: 200,
-        headers: { "content-type": "text/plain" },
-      }),
-    ]);
+    mockDownloadsWithF1Missing();
 
     const result = await searchFilesViaSearchApi({} as SlackApiClient, {
       auth: AUTH,
@@ -91,13 +95,7 @@ describe("searchFilesInChannelsFallback", () => {
 
   test("continues after a failed download in files.list results", async () => {
     process.env.XDG_RUNTIME_DIR = tempDir;
-    setFetchSequence([
-      new Response(null, { status: 404 }),
-      new Response("ok", {
-        status: 200,
-        headers: { "content-type": "text/plain" },
-      }),
-    ]);
+    mockDownloadsWithF1Missing();
 
     const client = {
       api: mock(async (method: string) => {

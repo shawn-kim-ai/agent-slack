@@ -3,7 +3,7 @@ import { extractFromChrome } from "../auth/chrome.ts";
 import { extractFromSlackDesktop } from "../auth/desktop.ts";
 import { extractFromFirefox } from "../auth/firefox.ts";
 import {
-  loadCredentials,
+  loadWorkspaceIndex,
   resolveDefaultWorkspace,
   resolveWorkspaceForUrl,
   upsertWorkspace,
@@ -50,7 +50,7 @@ export async function getClientForWorkspace(workspaceUrl?: string): Promise<{
   const selectorProvided = Boolean(selector);
   let resolvedWorkspaceUrl = normalizedSelectorUrl;
   if (selector) {
-    const creds = await loadCredentials();
+    const creds = await loadWorkspaceIndex();
     const resolved = resolveWorkspaceSelector(creds.workspaces, selector);
     if (resolved.ambiguous.length > 0) {
       const options = resolved.ambiguous.map((w) => w.workspace_url).join(", ");
@@ -116,11 +116,13 @@ export async function getClientForWorkspace(workspaceUrl?: string): Promise<{
       })),
     );
 
-    const desired = resolvedWorkspaceUrl
-      ? await resolveWorkspaceForUrl(resolvedWorkspaceUrl)
-      : selector
-        ? resolveWorkspaceSelector((await loadCredentials()).workspaces, selector).match
-        : await resolveDefaultWorkspace();
+    const matchedUrl =
+      resolvedWorkspaceUrl ??
+      (selector
+        ? resolveWorkspaceSelector((await loadWorkspaceIndex()).workspaces, selector).match
+            ?.workspace_url
+        : undefined);
+    const desired = matchedUrl ? await resolveWorkspaceForUrl(matchedUrl) : null;
     const chosen = desired ?? (!selectorProvided ? await resolveDefaultWorkspace() : null);
     if (chosen) {
       return {

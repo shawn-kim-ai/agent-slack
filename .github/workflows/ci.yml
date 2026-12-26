@@ -63,3 +63,71 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $actual -ne $version) {
             throw "Compiled binary smoke test failed: expected '$version', got '$actual' (exit $LASTEXITCODE)"
           }
+
+  release_build:
+    name: Release binaries (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: package.json
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build release binaries
+        run: bun run build:release
+
+      - name: Run the glibc and musl x64 binaries
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          test "$(./release/agent-slack-linux-x64 --version)" = "$version"
+          ./release/agent-slack-linux-x64 --help > /dev/null
+          # Fails if the build silently fell back to no bytecode.
+          BUN_JSC_verboseDiskCache=1 ./release/agent-slack-linux-x64 --version 2>&1 | grep "Cache hit"
+          musl() { docker run --rm -v "$PWD/release:/r:ro" --entrypoint /r/agent-slack-linux-x64-musl oven/bun:1.4.5-alpine "$@"; }
+          test "$(musl --version)" = "$version"
+          musl --help > /dev/null
+
+      - name: Keep the Windows binary for the Windows runner
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-binary
+          path: release/agent-slack-windows-x64.exe
+          retention-days: 1
+
+  release_windows:
+    name: Release binary (Windows)
+    needs: release_build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download the cross-compiled binary
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-binary
+
+      - name: Run it
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          $actual = (& ./agent-slack-windows-x64.exe --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $version) {
+            throw "expected '$version', got '$actual' (exit $LASTEXITCODE)"
+          }
+          & ./agent-slack-windows-x64.exe --help > $null
+          if ($LASTEXITCODE -ne 0) {
+            throw "--help failed with exit code $LASTEXITCODE"
+          }

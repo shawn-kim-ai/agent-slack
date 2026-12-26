@@ -1,12 +1,15 @@
-import * as emoji from "node-emoji";
+import type * as NodeEmoji from "node-emoji";
+
+// require() keeps callers synchronous while loading only when an emoji needs converting.
+const nodeEmoji = () => require("node-emoji") as typeof NodeEmoji;
 
 export function slackEmojiShortcodesToUnicode(text: string): string {
-  if (!text) {
-    return "";
+  if (!text || !text.includes(":")) {
+    return text || "";
   }
   // Prefer Slack-style emoji shortcodes (node-emoji) since Slack uses names
   // that don't always match other shortcode sets.
-  return emoji.emojify(text);
+  return nodeEmoji().emojify(text);
 }
 
 export function normalizeSlackReactionName(input: string): string {
@@ -27,7 +30,7 @@ export function normalizeSlackReactionName(input: string): string {
   }
 
   // Accept unicode emoji (🚀). Convert to :rocket: then strip colons.
-  const viaNodeEmoji = emoji.which(trimmed);
+  const viaNodeEmoji = nodeEmoji().which(trimmed);
   if (viaNodeEmoji) {
     return viaNodeEmoji;
   }

@@ -11,6 +11,15 @@ fi
 version=$(node -p "require('./package.json').version")
 tag="v$version"
 
+# Bytecode skips JS parsing at startup. Bun before 1.4.1 writes cross-compiled
+# bytecode that segfaults on launch (oven-sh/bun#18416).
+if node -e 'const [a,b,c]=process.argv[1].split(/[.-]/).map(Number);process.exit(a>1||(a===1&&(b>4||(b===4&&c>=1)))?0:1)' "$(bun --version)"; then
+  bytecode=1
+else
+  bytecode=
+  printf '%s\n' "warning: bun older than 1.4.1 — building without bytecode" >&2
+fi
+
 outdir="release"
 mkdir -p "$outdir"
 
@@ -18,7 +27,12 @@ build() {
   target=$1
   outfile=$2
   printf '%s\n' "Building $outfile ($target)"
-  bun build src/index.ts --compile --target="$target" --outfile="$outdir/$outfile" --define "AGENT_SLACK_BUILD_VERSION='$version'"
+  set --
+  # Only targets whose bytecode binary has been run. No --minify: it mangles names and stack traces.
+  case "$bytecode:$target" in
+    1:bun-darwin-arm64 | 1:bun-linux-* | 1:bun-windows-x64) set -- --bytecode --format=esm ;;
+  esac
+  bun build src/index.ts --compile "$@" --target="$target" --outfile="$outdir/$outfile" --define "AGENT_SLACK_BUILD_VERSION='$version'"
 }
 
 build "bun-darwin-arm64" "agent-slack-darwin-arm64"

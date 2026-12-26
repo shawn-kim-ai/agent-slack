@@ -4,6 +4,9 @@ import { renderSlackMessageContent } from "./render.ts";
 import { getNumber, getString, isRecord } from "../lib/object-type-guards.ts";
 import { isUserId } from "./user-id.ts";
 
+/** An entry lists the file in output. Without downloads it has no path. */
+export type ListedFile = DownloadResult | { ok: true; path?: undefined };
+
 export type CompactSlackMessage = {
   channel_id: string;
   ts: string;
@@ -36,7 +39,7 @@ export function toCompactMessage(
     maxSnippetChars?: number;
     maxBodyChars?: number;
     includeReactions?: boolean;
-    downloadedPaths?: Record<string, DownloadResult>;
+    downloadedPaths?: Record<string, ListedFile>;
   },
 ): CompactSlackMessage {
   const maxBodyChars = input?.maxBodyChars ?? 8000;

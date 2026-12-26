@@ -49,6 +49,7 @@ export function registerMessageCommand(input: { program: Command; ctx: CliContex
       "--refresh-users",
       "Refresh user profile cache before resolving user IDs (implies --resolve-users)",
     )
+    .option("--no-download", "Do not download attached files; list them without a local path")
     .action(async (...args) => {
       const [targetInput, options] = args as [string, MessageCommandOptions & { format?: string }];
       try {
@@ -75,8 +76,11 @@ export function registerMessageCommand(input: { program: Command; ctx: CliContex
     )
     .option("--ts <ts>", "Message ts (resolve message to its thread)")
     .option("--limit <n>", "Max messages to return for channel history (default 25, max 200)")
-    .option("--oldest <ts>", "Only messages after this ts (channel history mode)")
-    .option("--latest <ts>", "Only messages before this ts (channel history mode)")
+    .option(
+      "--oldest <ts>",
+      "Only messages after this ts (in a thread, this also drops an older root)",
+    )
+    .option("--latest <ts>", "Only messages before this ts (channel history or thread)")
     .option(
       "--with-reaction <emoji>",
       "Only include messages with this reaction (repeatable; channel history mode; requires --oldest)",
@@ -105,6 +109,7 @@ export function registerMessageCommand(input: { program: Command; ctx: CliContex
       "--refresh-users",
       "Refresh user profile cache before resolving user IDs (implies --resolve-users)",
     )
+    .option("--no-download", "Do not download attached files; list them without a local path")
     .action(async (...args) => {
       const [targetInput, options] = args as [string, MessageCommandOptions & { format?: string }];
       try {

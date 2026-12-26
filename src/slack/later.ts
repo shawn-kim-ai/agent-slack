@@ -44,12 +44,25 @@ export async function fetchLaterItems(
   let allRawItems: Record<string, unknown>[] = [];
   let counts: Record<string, unknown> = {};
   let nextCursor: string | undefined;
+  // Without this filter Slack returns no completed items. Counts-only keeps the plain request.
+  let filter = stateFilter === "completed" && !countsOnly ? "completed" : undefined;
 
   while (true) {
-    const resp = await client.api("saved.list", {
-      limit: 50,
-      cursor: currentCursor,
-    });
+    let resp: Record<string, unknown>;
+    try {
+      resp = await client.api("saved.list", {
+        limit: 50,
+        cursor: currentCursor,
+        ...(filter ? { filter } : {}),
+      });
+    } catch (error) {
+      // Slack refused the filtered first request: ask the plain way. Later pages belong to the filtered list.
+      if (!filter || currentCursor !== options?.cursor || !isSlackRefusal(error)) {
+        throw error;
+      }
+      filter = undefined;
+      continue;
+    }
 
     if (!currentCursor) {
       counts = isRecord(resp.counts) ? resp.counts : {};
@@ -100,6 +113,25 @@ export async function fetchLaterItems(
   // Limit results
   filtered = filtered.slice(0, limit);
 
+  const fetchInfo = (channel: string) => client.api("conversations.info", { channel });
+  const sharedInfo = new Map<string, ReturnType<typeof fetchInfo>>();
+  const channelInfo = (channel: string) => {
+    const shared = sharedInfo.get(channel);
+    if (!shared) {
+      const first = fetchInfo(channel);
+      sharedInfo.set(channel, first);
+      return first;
+    }
+    const started = Date.now();
+    // Each item keeps its own attempt after a quick failure; after a slow one, a second wait could outlast the command watchdog.
+    return shared.catch((error: unknown) => {
+      if (Date.now() - started > 5000) {
+        throw error;
+      }
+      return fetchInfo(channel);
+    });
+  };
+
   // Hydrate items in parallel
   result.items = await Promise.all(
     filtered.map(async (item) => {
@@ -114,9 +146,7 @@ export async function fetchLaterItems(
 
       // Resolve channel name
       try {
-        const info = await client.api("conversations.info", {
-          channel: channelId,
-        });
+        const info = await channelInfo(channelId);
         const ch = isRecord(info.channel) ? info.channel : null;
         if (ch) {
           channelName = getString(ch.name) ?? getString(ch.name_normalized) ?? undefined;
@@ -310,6 +340,12 @@ function getNext9am(daysFromNow: number): number {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+// Slack answered with an error code; timeouts and rate limits are not refusals.
+function isSlackRefusal(error: unknown): boolean {
+  const data = isRecord(error) && isRecord(error.data) ? error.data : undefined;
+  return typeof data?.error === "string" && data.error !== "ratelimited";
 }
 
 function asArray(value: unknown): unknown[] {

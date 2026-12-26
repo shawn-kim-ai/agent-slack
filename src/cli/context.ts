@@ -3,7 +3,7 @@ import { extractFromChrome } from "../auth/chrome.ts";
 import { parseSlackCurlCommand } from "../auth/curl.ts";
 import { extractFromSlackDesktop } from "../auth/desktop.ts";
 import { extractFromFirefox } from "../auth/firefox.ts";
-import { loadCredentials, upsertWorkspaces } from "../auth/store.ts";
+import { loadWorkspaceIndex, upsertWorkspaces } from "../auth/store.ts";
 import { normalizeChannelInput } from "../slack/channels.ts";
 import type { SlackApiClient } from "../slack/client.ts";
 import { type SlackAuth } from "../slack/client.ts";
@@ -107,8 +107,8 @@ async function assertWorkspaceSpecifiedForChannelNames(input: {
     return;
   }
 
-  const creds = await loadCredentials();
-  if ((creds.workspaces?.length ?? 0) <= 1) {
+  const creds = await loadWorkspaceIndex();
+  if (creds.workspaces.length <= 1) {
     return;
   }
 

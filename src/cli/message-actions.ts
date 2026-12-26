@@ -51,6 +51,7 @@ export type MessageCommandOptions = {
   includeReactions?: boolean;
   resolveUsers?: boolean;
   refreshUsers?: boolean;
+  download?: boolean;
 };
 
 export function parseLimit(raw: string | undefined): number | undefined {

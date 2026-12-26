@@ -14,6 +14,8 @@ type SearchCommandOptions = {
   maxContentChars?: string;
   resolveUsers?: boolean;
   refreshUsers?: boolean;
+  download?: boolean;
+  fast?: boolean;
 };
 
 function addSearchOptions(cmd: Command): Command {
@@ -40,6 +42,10 @@ function addSearchOptions(cmd: Command): Command {
     .option(
       "--refresh-users",
       "Refresh user profile cache before resolving referenced users (implies --resolve-users)",
+    )
+    .option(
+      "--no-download",
+      "Do not download attached files; list them without a local path (search messages only)",
     );
 }
 
@@ -79,7 +85,8 @@ async function runSearch(input: {
           content_type: contentType,
           limit,
           max_content_chars: maxContentChars,
-          download: true,
+          download: input.options.download,
+          fast: input.options.fast,
           resolve_users: Boolean(input.options.resolveUsers || input.options.refreshUsers),
           refresh_users: Boolean(input.options.refreshUsers),
         },
@@ -99,18 +106,24 @@ export function registerSearchCommand(input: { program: Command; ctx: CliContext
     kind: "messages" | "files" | "all";
     name: string;
     desc: string;
-  }): Command =>
-    addSearchOptions(searchCmd.command(spec.name).description(spec.desc))
-      .argument("<query>", "Search query")
-      .action(async (...args) => {
-        const [query, options] = args as [string, SearchCommandOptions];
-        try {
-          await runSearch({ ctx: input.ctx, kind: spec.kind, query, options });
-        } catch (err: unknown) {
-          console.error(input.ctx.errorMessage(err));
-          process.exitCode = 1;
-        }
-      });
+  }): Command => {
+    const cmd = addSearchOptions(searchCmd.command(spec.name).description(spec.desc));
+    if (spec.kind !== "files") {
+      cmd.option(
+        "--fast",
+        "Show messages as search returns them, without refetching each: bot authors can differ (no bot_id, sometimes a user_id) and recent edits or deletions may not show. No effect with --channel",
+      );
+    }
+    return cmd.argument("<query>", "Search query").action(async (...args) => {
+      const [query, options] = args as [string, SearchCommandOptions];
+      try {
+        await runSearch({ ctx: input.ctx, kind: spec.kind, query, options });
+      } catch (err: unknown) {
+        console.error(input.ctx.errorMessage(err));
+        process.exitCode = 1;
+      }
+    });
+  };
 
   create({ kind: "all", name: "all", desc: "Search messages and files" });
   create({ kind: "messages", name: "messages", desc: "Search messages" });

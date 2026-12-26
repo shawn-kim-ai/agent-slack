@@ -168,6 +168,8 @@ export SLACK_TOKEN="xoxb-..."
 agent-slack auth test
 ```
 
+To skip repeat scans, `agent-slack` remembers which ID a handle or channel name had, when a workspace URL is known. It checks each entry with Slack before use. The files hold only names and IDs. To clear them, delete `names-cache-*.json` in `~/.agent-slack/` (or `$XDG_RUNTIME_DIR/agent-slack/`).
+
 ## Targets: URL or channel
 
 `message get` / `message list` accept either a Slack message URL or a channel reference:
@@ -206,6 +208,10 @@ agent-slack message get "https://workspace.slack.com/archives/C123/p170000000000
 
 # Full thread for a message
 agent-slack message list "https://workspace.slack.com/archives/C123/p1700000000000000"
+
+# Only the replies after the last ts you saw. --oldest and --latest are exclusive, and a
+# thread root outside the range is left out, as in channel history. Prints {} if nothing matches.
+agent-slack message list "#general" --thread-ts "1770165109.000001" --oldest "1770165200.000001"
 
 # Recent channel messages (browse channel history)
 agent-slack message list "#general" --limit 20
@@ -481,6 +487,8 @@ When to use which:
 
 `message get/list` auto-download attached files to an agent-friendly temp directory and return file metadata in `message.files[]`, including `name` when Slack provides the original filename and `path` for the local download. Failed downloads keep the attachment entry, preserve `message.files[].path` with a local `.download-error.txt` file, and include `message.files[].error`. `search messages` and `search all` use the same attachment shape for message results, while `search files` skips entries whose download fails. Use `search messages --content-type file` when you also need the source-message permalink for a reply.
 
+Pass `--no-download` to `message get`, `message list`, or `search messages` when you only need the text. No file is downloaded, and `files[]` lists `name`, `mimetype`, and `mode` without a `path`. `search files` and `search all` reject this option because they need local paths.
+
 - macOS default: `~/.agent-slack/tmp/downloads/`
 
 Agents can read those paths directly (e.g. snippets as `.txt`, images as `.png`).
@@ -497,6 +505,13 @@ agent-slack search messages "stably ai" --user "@stablyai" --channel general
 # Search files only (downloads files and returns local paths)
 agent-slack search files "testing" --content-type snippet --limit 10
 ```
+
+`search messages` and `search all` fetch each found message again. Pass `--fast` to show the messages as Slack's search returns them, which is much quicker. It still fetches a message when the search result alone cannot show it. Two things can differ from the default:
+
+- The author of a bot message: `bot_id` is missing, and `user_id` sometimes appears instead.
+- Recent edits and deletions may not show.
+
+`--fast` has no effect with `--channel`, which does not fetch messages again.
 
 Tips:
 

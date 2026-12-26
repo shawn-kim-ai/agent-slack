@@ -1,4 +1,14 @@
-export function shouldStartCommandWatchdog(args: string[], platform = process.platform): boolean {
+export function shouldStartCommandWatchdog(
+  args: string[],
+  platform = process.platform,
+  ci = Boolean(process.env.CI),
+): boolean {
+  if (!ci) {
+    const [command, subcommand] = args.filter((arg) => arg !== "--safe-mode");
+    if (command === "message" && subcommand === "compose") {
+      return false;
+    }
+  }
   const firstPositional = platform === "darwin" ? args.findIndex((arg) => !arg.startsWith("-")) : 0;
   const positional = firstPositional === -1 ? [] : args.slice(firstPositional);
   const [command, subcommand] =
