@@ -1,7 +1,6 @@
 import type { SlackApiClient } from "./client.ts";
 import { asArray, getString, isRecord } from "../lib/object-type-guards.ts";
 import { isUserId } from "./user-id.ts";
-import { scanPages } from "./scan-pages.ts";
 
 export type CompactSlackUser = {
   id: string;
@@ -31,7 +30,6 @@ export async function listUsers(
   const includeBots = options?.includeBots ?? false;
 
   let next_cursor: string | undefined;
-  let listedIds: string[] | undefined;
   const [out, dmMap] = await Promise.all([
     (async () => {
       const users: CompactSlackUser[] = [];
@@ -42,25 +40,25 @@ export async function listUsers(
         const members = asArray(resp.members).filter(isRecord);
         const eligible = members.filter((m) => getString(m.id) && (includeBots || !m.is_bot));
         const remaining = limit - users.length;
-        if (eligible.length > remaining) {
+        // A server that ignores `limit` cannot be re-read shorter; the size check also ends the loop.
+        if (eligible.length > remaining && members.length <= pageSize) {
           // next_cursor must point right after the last user we keep, so re-read exactly that far.
           pageSize = members.indexOf(eligible[remaining - 1]!) + 1;
           continue;
         }
-        users.push(...eligible.map(toCompactUser));
+        users.push(...eligible.slice(0, remaining).map(toCompactUser));
         const meta = isRecord(resp.response_metadata) ? resp.response_metadata : null;
         next_cursor = (meta ? getString(meta.next_cursor) : undefined) || undefined;
         if (!next_cursor) {
           break;
         }
         cursor = next_cursor;
-        // Never shrink to what is left: a run of bots would cost one call per bot.
-        pageSize = 200;
+        // A page of only bots means a bot run: shrinking to what is left would cost a call per bot.
+        pageSize = eligible.length === 0 ? 200 : Math.min(200, limit - users.length);
       }
-      listedIds = users.map((u) => u.id);
       return users;
     })(),
-    fetchDmMap(client, (map) => listedIds?.every((id) => map.has(id)) ?? false),
+    fetchDmMap(client),
   ]);
 
   for (const u of out) {
@@ -146,11 +144,9 @@ export async function resolveUserIds(
     });
   }
 
-  if (pending.size === 0) {
-    return ids;
-  }
-
-  for await (const resp of scanPages(client, "users.list")) {
+  let cursor: string | undefined;
+  while (pending.size > 0) {
+    const resp = await client.api("users.list", { limit: 200, cursor });
     const members = asArray(resp.members).filter(isRecord);
     for (const [index, matches] of pending) {
       const found = members.find(matches);
@@ -160,19 +156,24 @@ export async function resolveUserIds(
         pending.delete(index);
       }
     }
-    if (pending.size === 0) {
+    const meta = isRecord(resp.response_metadata) ? resp.response_metadata : null;
+    cursor = meta ? getString(meta.next_cursor) : undefined;
+    if (!cursor) {
       break;
     }
   }
   return ids;
 }
 
-async function fetchDmMap(
-  client: SlackApiClient,
-  hasAll: (map: Map<string, string>) => boolean,
-): Promise<Map<string, string>> {
+async function fetchDmMap(client: SlackApiClient): Promise<Map<string, string>> {
   const map = new Map<string, string>();
-  for await (const resp of scanPages(client, "conversations.list", { types: "im" })) {
+  let cursor: string | undefined;
+  for (;;) {
+    const resp = await client.api("conversations.list", {
+      types: "im",
+      limit: 200,
+      cursor,
+    });
     const channels = asArray(resp.channels).filter(isRecord);
     for (const ch of channels) {
       const id = getString(ch.id);
@@ -181,9 +182,12 @@ async function fetchDmMap(
         map.set(user, id);
       }
     }
-    if (hasAll(map)) {
+    const meta = isRecord(resp.response_metadata) ? resp.response_metadata : null;
+    const next = meta ? getString(meta.next_cursor) : undefined;
+    if (!next) {
       break;
     }
+    cursor = next;
   }
   return map;
 }

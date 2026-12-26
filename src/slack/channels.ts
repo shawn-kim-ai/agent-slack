@@ -1,6 +1,5 @@
 import type { SlackApiClient } from "./client.ts";
 import { asArray, getString, isRecord } from "../lib/object-type-guards.ts";
-import { scanPages } from "./scan-pages.ts";
 
 const DEFAULT_CONVERSATION_TYPES = "public_channel,private_channel,im,mpim";
 
@@ -53,7 +52,7 @@ export async function resolveChannelId(client: SlackApiClient, input: string): P
   }
 
   // Slack has no name→ID lookup API. conversations.list paginates the entire
-  // workspace (under 1000 at a time), which is O(channels) API calls — 3+ minutes in
+  // workspace (200 at a time), which is O(channels) API calls — 3+ minutes in
   // large workspaces. search.messages with `in:#name` resolves it in one call
   // by returning a message whose metadata includes the channel ID.
   try {
@@ -77,16 +76,27 @@ export async function resolveChannelId(client: SlackApiClient, input: string): P
   }
 
   // Fallback: paginate conversations.list until we find a match
-  for await (const resp of scanPages(client, "conversations.list", {
-    exclude_archived: true,
-    types: "public_channel,private_channel",
-  })) {
+  let cursor: string | undefined;
+  for (;;) {
+    const resp = await client.api("conversations.list", {
+      exclude_archived: true,
+      limit: 200,
+      cursor,
+      types: "public_channel,private_channel",
+    });
     const chans = asArray(resp.channels).filter(isRecord);
     for (const c of chans) {
       if (getString(c.name) === name && getString(c.id)) {
         return getString(c.id)!;
       }
     }
+
+    const meta = isRecord(resp.response_metadata) ? resp.response_metadata : null;
+    const next = meta ? getString(meta.next_cursor) : undefined;
+    if (!next) {
+      break;
+    }
+    cursor = next;
   }
 
   throw new Error(`Could not resolve channel name: #${name}`);
