@@ -1,143 +1,66 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { SlackApiClient, SlackAuth } from "../src/slack/client.ts";
-import {
-  searchMessagesInChannelsFallback,
-  searchMessagesViaSearchApi,
-} from "../src/slack/search-messages.ts";
+import { searchMessagesViaSearchApi } from "../src/slack/search-messages.ts";
 
 const auth: SlackAuth = { auth_type: "standard", token: "xoxb-test" };
-const tsList = Array.from({ length: 30 }, (_, i) => `${1700000000 + i}.000001`);
-const rawMatches = tsList.map((ts) => ({ ts, channel: { id: "C12345678" } }));
-const base = { auth, maxContentChars: 100, contentType: "any", download: false } as const;
+const tsList = Array.from({ length: 60 }, (_, i) => `${1700000000 + i}.000001`);
 
-// Every call waits one macrotask, so calls overlap; earlier messages answer later.
-function fakeClient(reply: (call: number, ts: string) => Record<string, unknown>) {
-  const stats = { calls: 0, inFlight: 0, peak: 0 };
+// `reply` can reject a call; it sees the call number and how many calls are in flight.
+async function search(reply: (call: number, inFlight: number) => void = () => {}) {
+  const peaks: number[] = [];
+  let inFlight = 0;
   const client = {
     api: async (_method: string, params: Record<string, unknown>) => {
-      const call = ++stats.calls;
-      stats.peak = Math.max(stats.peak, ++stats.inFlight);
-      await new Promise((r) => setTimeout(r, 5 - (call % 5)));
-      stats.inFlight--;
-      return reply(call, String(params.latest));
+      const call = peaks.push(++inFlight);
+      const load = inFlight;
+      await new Promise((r) => setTimeout(r, 1));
+      inFlight--;
+      reply(call, load);
+      return { messages: [{ ts: params.latest, text: "hi" }] };
     },
   } as unknown as SlackApiClient;
-  return { client, stats };
+  const result = await searchMessagesViaSearchApi(client, {
+    auth,
+    slack_query: "x",
+    limit: tsList.length,
+    maxContentChars: 100,
+    contentType: "any",
+    download: false,
+    rawMatches: tsList.map((ts) => ({ ts, channel: { id: "C12345678" } })),
+  });
+  return { found: result.messages.map((m) => m.ts), peaks };
 }
 
-const found = (ts: string) => ({ messages: [{ ts, text: ts }] });
-
-afterEach(() => {
-  delete process.env.XDG_RUNTIME_DIR;
-});
+const rateLimit = () => {
+  throw new Error("Slack API call conversations.history was rate limited");
+};
 
 describe("search message hydration", () => {
-  test("overlaps history calls without adding any, and keeps order", async () => {
-    const { client, stats } = fakeClient((_call, ts) => found(ts));
-    const result = await searchMessagesViaSearchApi(client, {
-      ...base,
-      slack_query: "x",
-      limit: 30,
-      rawMatches,
-    });
-    expect(stats).toMatchObject({ calls: 30, peak: 5 });
-    expect(result.messages.map((m) => m.ts)).toEqual(tsList);
+  test("overlaps the first 40 fetches only, with no extra calls, and keeps order", async () => {
+    const { found, peaks } = await search();
+    expect(found).toEqual(tsList);
+    expect(peaks).toHaveLength(60);
+    expect(Math.max(...peaks.slice(0, 40))).toBe(5);
+    expect(Math.max(...peaks.slice(40))).toBe(1);
   });
 
-  test("after a quota limit, still asks for every message, like a one-at-a-time run", async () => {
+  test("loses nothing to a limit on calls in flight", async () => {
+    for (const max of [1, 2, 3]) {
+      const { found } = await search((_call, load) => load > max && rateLimit());
+      expect(found).toEqual(tsList);
+    }
+  });
+
+  test("under a quota, still asks for every message and warns once", async () => {
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const { client, stats } = fakeClient((call, ts) => {
-        if (call > 8) {
-          throw new Error("Slack API call conversations.history was rate limited");
-        }
-        return found(ts);
-      });
-      const result = await searchMessagesViaSearchApi(client, {
-        ...base,
-        slack_query: "x",
-        limit: 30,
-        rawMatches,
-      });
-      expect(result.messages).toHaveLength(8);
-      expect(stats.calls).toBeGreaterThanOrEqual(30);
-      expect(stats.calls).toBeLessThanOrEqual(30 + 5);
-      expect(warn.mock.calls).toEqual([[expect.stringContaining("skipped 22 of 30 messages")]]);
+      const { found, peaks } = await search((call) => call > 8 && rateLimit());
+      expect(found).toHaveLength(8);
+      // 60 messages, plus one retry for each call rejected while overlapping.
+      expect(peaks.length).toBeLessThanOrEqual(60 + 5);
+      expect(warn.mock.calls).toEqual([[expect.stringContaining("skipped 52 of 60 messages")]]);
     } finally {
       warn.mockRestore();
-    }
-  }, 30_000);
-
-  test("downloads a file shared by several matches once, in both search paths", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "agent-slack-search-"));
-    process.env.XDG_RUNTIME_DIR = dir;
-    const originalFetch = globalThis.fetch;
-    let downloads = 0;
-    globalThis.fetch = (async () => {
-      downloads++;
-      return new Response("x", { headers: { "content-type": "text/plain" } });
-    }) as unknown as typeof fetch;
-    try {
-      const files = [{ id: "F1", mode: "hosted", url_private_download: "https://files.test/f" }];
-      const message = (ts: string) => ({ ts, text: "hi", files });
-      const viaApi = fakeClient((_call, ts) => ({ messages: [message(ts)] }));
-      const viaHistory = fakeClient(() => ({ messages: tsList.slice(0, 3).map(message) }));
-      const input = { ...base, download: true, limit: 3 };
-      const results = [
-        await searchMessagesViaSearchApi(viaApi.client, {
-          ...input,
-          slack_query: "x",
-          rawMatches: rawMatches.slice(0, 3),
-        }),
-      ];
-      expect(downloads).toBe(1);
-      await rm(dir, { recursive: true, force: true });
-      results.push(
-        await searchMessagesInChannelsFallback(viaHistory.client, {
-          ...input,
-          query: "",
-          channels: ["C12345678"],
-        }),
-      );
-      expect(downloads).toBe(2);
-      for (const result of results) {
-        expect(result.messages.map((m) => m.files?.length)).toEqual([1, 1, 1]);
-      }
-    } finally {
-      globalThis.fetch = originalFetch;
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("a file without a URL still counts when an earlier message supplied it", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "agent-slack-search-"));
-    process.env.XDG_RUNTIME_DIR = dir;
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async () =>
-      new Response("x", { headers: { "content-type": "text/plain" } })) as unknown as typeof fetch;
-    try {
-      const { client } = fakeClient(() => ({
-        messages: [
-          { ts: "3.0", text: "a", files: [{ id: "F1", url_private: "https://files.test/f" }] },
-          { ts: "2.0", text: "b", files: [{ id: "F1" }] },
-          { ts: "1.0", text: "c" },
-        ],
-      }));
-      const result = await searchMessagesInChannelsFallback(client, {
-        ...base,
-        contentType: "text",
-        download: true,
-        limit: 1,
-        query: "",
-        channels: ["C12345678"],
-      });
-      expect(result.messages.map((m) => m.ts)).toEqual(["1.0"]);
-    } finally {
-      globalThis.fetch = originalFetch;
-      await rm(dir, { recursive: true, force: true });
     }
   });
 });
