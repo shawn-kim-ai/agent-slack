@@ -4,6 +4,7 @@ import {
   listConversationsViaCounts,
   listUserConversations,
   normalizeConversationsPage,
+  resolveChannelId,
 } from "../src/slack/channels.ts";
 import type { SlackApiClient } from "../src/slack/client.ts";
 
@@ -191,5 +192,94 @@ describe("conversations list helpers", () => {
     const infoCalls = calls.filter((c) => c.method === "conversations.info");
     expect(infoCalls).toHaveLength(2);
     expect(page.channels.map((c) => c.id)).toEqual(["C1", "C2"]);
+  });
+});
+
+describe("resolveChannelId", () => {
+  type Reply = Record<string, unknown> | Error;
+
+  function createResolveClient(replies: { search: Reply; list: Reply }) {
+    const methods: string[] = [];
+    const client = {
+      api: async (method: string) => {
+        methods.push(method);
+        const reply = method === "search.messages" ? replies.search : replies.list;
+        if (reply instanceof Error) {
+          throw reply;
+        }
+        return reply;
+      },
+    } as unknown as SlackApiClient;
+    return { client, methods };
+  }
+
+  async function resolveError(client: SlackApiClient): Promise<Error> {
+    try {
+      await resolveChannelId(client, "#general");
+    } catch (error) {
+      return error as Error;
+    }
+    throw new Error("resolveChannelId resolved; expected it to throw");
+  }
+
+  const noMatches = { messages: { matches: [] } };
+
+  test("returns the channel id from search.messages without listing", async () => {
+    const { client, methods } = createResolveClient({
+      search: { messages: { matches: [{ channel: { id: "C12345678" } }] } },
+      list: new Error("conversations.list must not be called"),
+    });
+
+    expect(await resolveChannelId(client, "#general")).toBe("C12345678");
+    expect(methods).toEqual(["search.messages"]);
+  });
+
+  test("falls back to conversations.list when search.messages throws", async () => {
+    const { client } = createResolveClient({
+      search: new Error("missing_scope"),
+      list: { channels: [{ id: "C87654321", name: "general" }] },
+    });
+
+    expect(await resolveChannelId(client, "#general")).toBe("C87654321");
+  });
+
+  test("keeps the channel name and list failure when conversations.list throws", async () => {
+    const listError = new Error("ratelimited");
+    const { client } = createResolveClient({ search: noMatches, list: listError });
+
+    const error = await resolveError(client);
+
+    expect(error.message).toBe(
+      "Could not resolve channel name: #general; conversations.list failed: ratelimited",
+    );
+    expect(error.cause).toBe(listError);
+  });
+
+  test("keeps both failure reasons when search.messages and conversations.list throw", async () => {
+    const listError = new Error("invalid_auth");
+    const { client } = createResolveClient({
+      search: new Error("missing_scope"),
+      list: listError,
+    });
+
+    const error = await resolveError(client);
+
+    expect(error.message).toBe(
+      "Could not resolve channel name: #general (search.messages failed: missing_scope); conversations.list failed: invalid_auth",
+    );
+    expect(error.cause).toBe(listError);
+  });
+
+  test("keeps the search failure when conversations.list has no such channel", async () => {
+    const { client } = createResolveClient({
+      search: new Error("missing_scope"),
+      list: { channels: [] },
+    });
+
+    const error = await resolveError(client);
+
+    expect(error.message).toBe(
+      "Could not resolve channel name: #general (search.messages failed: missing_scope)",
+    );
   });
 });
