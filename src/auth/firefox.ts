@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { snappyUncompress } from "hysnappy";
 
 import {
   copySqliteForRead,
@@ -18,6 +19,41 @@ export type FirefoxExtracted = {
 
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\u0000-\u001F]/g;
+
+const COMPRESSION_NONE = 0;
+const COMPRESSION_SNAPPY = 1;
+const MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
+
+function readSnappyUncompressedLength(value: Uint8Array): number | null {
+  let length = 0;
+  for (let i = 0; i < Math.min(value.length, 5); i++) {
+    const byte = value[i]!;
+    // Multiplied, not shifted: the fifth byte overflows a 32-bit shift into a negative length.
+    length += (byte & 0x7f) * 2 ** (7 * i);
+    if ((byte & 0x80) === 0) {
+      return length <= MAX_UNCOMPRESSED_BYTES ? length : null;
+    }
+  }
+  return null;
+}
+
+function decodeStorageValue(value: unknown, compressionType: number): unknown | null {
+  if (compressionType === COMPRESSION_NONE) {
+    return value;
+  }
+  if (compressionType !== COMPRESSION_SNAPPY || !(value instanceof Uint8Array)) {
+    return null;
+  }
+  const length = readSnappyUncompressedLength(value);
+  if (length === null) {
+    return null;
+  }
+  try {
+    return snappyUncompress(value, length);
+  } catch {
+    return null;
+  }
+}
 
 function toStringValue(value: unknown): string {
   if (typeof value === "string") {
@@ -167,11 +203,15 @@ async function extractTeamsFromProfile(
     try {
       const rows = (await queryReadonlySqlite(
         copied.copyPath,
-        "select key, value from data where key in ('localConfig_v2', 'localConfig_v3') order by key desc",
-      )) as { key: string; value: unknown }[];
+        "select key, value, compression_type from data where key in ('localConfig_v2', 'localConfig_v3') order by key desc",
+      )) as { key: string; value: unknown; compression_type: number }[];
 
       for (const row of rows) {
-        const cfg = parseJsonObjectFromValue(row.value);
+        const value = decodeStorageValue(row.value, row.compression_type);
+        if (value === null) {
+          continue;
+        }
+        const cfg = parseJsonObjectFromValue(value);
         const teamsRaw =
           cfg && typeof cfg.teams === "object" && cfg.teams !== null ? cfg.teams : {};
         const parsedTeams = Object.values(teamsRaw)
@@ -181,7 +221,7 @@ async function extractTeamsFromProfile(
           return { teams: parsedTeams, sourcePath: dbPath };
         }
 
-        const rawTeams = extractTeamsFromRawText(toStringValue(row.value));
+        const rawTeams = extractTeamsFromRawText(toStringValue(value));
         if (rawTeams.length > 0) {
           return { teams: rawTeams, sourcePath: dbPath };
         }
