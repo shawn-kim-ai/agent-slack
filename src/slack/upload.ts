@@ -152,6 +152,35 @@ export async function uploadFilesForDraft(input: {
 }
 
 /**
+ * Post already-uploaded private files, with optional rich text, as one thread
+ * reply that also shows in the parent channel. Returns the posted message ts.
+ *
+ * `files.completeUploadExternal` has no broadcast option, so this uses
+ * `files.share`, the undocumented session endpoint of Slack's own web client.
+ * It requires browser-style auth (xoxc/xoxd).
+ *
+ * Callers must not delete the files when this fails: after a timeout Slack may
+ * still have posted the message, and deleting its files would break it.
+ */
+export async function shareFilesToThread(input: {
+  client: SlackApiClient;
+  channelId: string;
+  threadTs: string;
+  fileIds: string[];
+  blocks?: unknown[] | null;
+}): Promise<string | undefined> {
+  const resp = await input.client.api("files.share", {
+    files: input.fileIds.join(","),
+    channel: input.channelId,
+    thread_ts: input.threadTs,
+    broadcast: true,
+    ...(input.blocks ? { blocks: input.blocks } : {}),
+    client_msg_id: crypto.randomUUID(),
+  });
+  return getString(resp.file_msg_ts);
+}
+
+/**
  * Best-effort delete of files uploaded for a draft that never got bound to a
  * draft (the drafts.create/update call failed after the upload). Each delete
  * is independent and failures are swallowed — this is cleanup, not a path the

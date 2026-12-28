@@ -3,7 +3,11 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { SlackApiClient } from "../src/slack/client.ts";
-import { uploadFilesForDraft, uploadLocalFilesToSlack } from "../src/slack/upload.ts";
+import {
+  shareFilesToThread,
+  uploadFilesForDraft,
+  uploadLocalFilesToSlack,
+} from "../src/slack/upload.ts";
 
 type Call = { method: string; params: Record<string, unknown> };
 
@@ -210,6 +214,52 @@ describe("uploadFilesForDraft", () => {
     await expect(
       uploadFilesForDraft({ client, filePaths: [join(tempDir, "adir")] }),
     ).rejects.toThrow(/not a file/);
+  });
+});
+
+describe("shareFilesToThread", () => {
+  test("shares every file in order as one broadcast reply and returns its ts", async () => {
+    const { client, calls } = createClient({
+      "files.share": { ok: true, file_msg_ts: "456.000200" },
+    });
+    const blocks = [{ type: "rich_text", elements: [] }];
+
+    const ts = await shareFilesToThread({
+      client,
+      channelId: "C1",
+      threadTs: "123.000100",
+      fileIds: ["F1", "F2"],
+      blocks,
+    });
+
+    expect(ts).toBe("456.000200");
+    expect(calls).toEqual([
+      {
+        method: "files.share",
+        params: {
+          files: "F1,F2",
+          channel: "C1",
+          thread_ts: "123.000100",
+          broadcast: true,
+          blocks,
+          client_msg_id: expect.any(String),
+        },
+      },
+    ]);
+  });
+
+  test("omits blocks when there is no text", async () => {
+    const { client, calls } = createClient({});
+
+    await shareFilesToThread({
+      client,
+      channelId: "C1",
+      threadTs: "123.000100",
+      fileIds: ["F1"],
+      blocks: null,
+    });
+
+    expect(calls[0]?.params).not.toHaveProperty("blocks");
   });
 });
 

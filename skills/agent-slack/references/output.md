@@ -7,7 +7,7 @@ Slack data commands print JSON to stdout. Help, update, and some authentication 
 
 `message get` returns one message and an optional thread summary. `message list` returns chronological messages; in thread mode this includes the root and all replies. Both accept `--format text` to print one line per message (`<local time> <author> [reply] <text>`, with newlines collapsed; thread-mode lists omit `[reply]`) instead of JSON.
 
-Immediate non-attachment sends return `ts` and usually a `permalink`. Attachment sends return neither; scheduled sends return `scheduled_message_id` and `post_at` instead.
+Immediate non-attachment sends return `ts` and usually a `permalink`. Attachment sends return neither, except that `--attach` with `--reply-broadcast` returns both; scheduled sends return `scheduled_message_id` and `post_at` instead.
 
 `canvas create` returns `canvas: { id, title?, channel_id? }`. `canvas get` returns `canvas: { id, title?, markdown }`.
 `canvas edit` returns `ok: true` and `canvas: { id, operation }` after Slack accepts the change.

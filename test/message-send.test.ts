@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,7 @@ import {
   cancelScheduledMessage,
   listScheduledMessages,
 } from "../src/cli/message-scheduled-actions.ts";
+import type { SlackAuth } from "../src/slack/client.ts";
 import {
   parseAbsoluteSchedule,
   parseRelativeSchedule,
@@ -16,15 +17,32 @@ import {
 } from "../src/slack/scheduled-messages.ts";
 import { withEnvironment } from "./helpers/environment.ts";
 
+const BROWSER_AUTH: SlackAuth = {
+  auth_type: "browser",
+  xoxc_token: "xoxc-1",
+  xoxd_cookie: "xoxd-1",
+};
+
 function createContext(
   calls: { method: string; params: Record<string, unknown> }[],
-  fixtures: { historyMessages?: Record<string, unknown>[] } = {},
+  fixtures: {
+    historyMessages?: Record<string, unknown>[];
+    auth?: SlackAuth;
+    shareFile?: () => Record<string, unknown>;
+  } = {},
 ) {
   const client = {
     api: async (method: string, params: Record<string, unknown>) => {
       calls.push({ method, params });
       if (method === "files.getUploadURLExternal") {
-        return { ok: true, upload_url: "https://upload.example/file", file_id: "F123" };
+        return {
+          ok: true,
+          upload_url: "https://upload.example/file",
+          file_id: `F-${params.filename}`,
+        };
+      }
+      if (method === "files.share") {
+        return fixtures.shareFile?.() ?? { ok: true, file_msg_ts: "1770165109.628379" };
       }
       if (method === "chat.postMessage") {
         return { ok: true, channel: String(params.channel), ts: "1770165109.628379" };
@@ -79,7 +97,7 @@ function createContext(
     }) => input.work(),
     getClientForWorkspace: async () => ({
       client: client as never,
-      auth: { auth_type: "standard", token: "x" as const },
+      auth: fixtures.auth ?? { auth_type: "standard", token: "x" },
       workspace_url: "https://workspace.slack.com",
     }),
     normalizeUrl: (u: string) => u,
@@ -354,6 +372,189 @@ describe("sendMessage", () => {
       thread_ts: "1770160000.000001",
       blocks,
       reply_broadcast: true,
+    });
+  });
+
+  describe("--reply-broadcast with --attach", () => {
+    const threadTs = "1770160000.000001";
+    let dir: string;
+    let first: string;
+    let second: string;
+    let fetchMock: ReturnType<typeof mock>;
+
+    beforeEach(async () => {
+      dir = await mkdtemp(join(tmpdir(), "agent-slack-send-test-"));
+      first = join(dir, "before.png");
+      second = join(dir, "after.png");
+      await writeFile(first, "before");
+      await writeFile(second, "after");
+      fetchMock = mock(async () => new Response("", { status: 200 }));
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+    });
+
+    afterEach(async () => {
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    test("posts the text and every file as one broadcast reply", async () => {
+      const calls: { method: string; params: Record<string, unknown> }[] = [];
+      const ctx = createContext(calls, {
+        auth: BROWSER_AUTH,
+        historyMessages: [{ ts: "1770160500.000100", thread_ts: threadTs, text: "root" }],
+      });
+
+      const result = await sendMessage({
+        ctx,
+        targetInput: "https://workspace.slack.com/archives/C12345678/p1770160500000100",
+        text: "new dashboard",
+        options: { replyBroadcast: true, attach: [first, second] },
+      });
+
+      expect(calls.map((c) => c.method)).toEqual([
+        "conversations.history",
+        "files.getUploadURLExternal",
+        "files.getUploadURLExternal",
+        "files.completeUploadExternal",
+        "files.share",
+      ]);
+      expect(calls[3]?.params).not.toHaveProperty("channel_id");
+      expect(calls[4]?.params).toEqual({
+        files: "F-before.png,F-after.png",
+        channel: "C12345678",
+        thread_ts: threadTs,
+        broadcast: true,
+        blocks: [
+          {
+            type: "rich_text",
+            elements: [
+              { type: "rich_text_section", elements: [{ type: "text", text: "new dashboard" }] },
+            ],
+          },
+        ],
+        client_msg_id: expect.any(String),
+      });
+      expect(result).toEqual({
+        ok: true,
+        channel_id: "C12345678",
+        ts: "1770165109.628379",
+        thread_ts: threadTs,
+        permalink:
+          "https://workspace.slack.com/archives/C12345678/p1770165109628379?thread_ts=1770160000.000001&cid=C12345678",
+      });
+    });
+
+    test.each(["", " \n "])("omits blocks when the text is %j", async (text) => {
+      const calls: { method: string; params: Record<string, unknown> }[] = [];
+      const ctx = createContext(calls, { auth: BROWSER_AUTH });
+
+      await sendMessage({
+        ctx,
+        targetInput: "C12345678",
+        text,
+        options: { threadTs, replyBroadcast: true, attach: [first] },
+      });
+
+      const share = calls.find((c) => c.method === "files.share");
+      expect(share?.params.files).toBe("F-before.png");
+      expect(share?.params).not.toHaveProperty("blocks");
+    });
+
+    test("rejects a standard token before uploading", async () => {
+      const calls: { method: string; params: Record<string, unknown> }[] = [];
+      const ctx = createContext(calls);
+
+      await expect(
+        sendMessage({
+          ctx,
+          targetInput: "C12345678",
+          text: "new dashboard",
+          options: { threadTs, replyBroadcast: true, attach: [first] },
+        }),
+      ).rejects.toThrow(/--reply-broadcast with --attach requires browser auth/);
+
+      expect(calls).toHaveLength(0);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    test("rejects a DM message URL before uploading", async () => {
+      const calls: { method: string; params: Record<string, unknown> }[] = [];
+      const ctx = createContext(calls, {
+        auth: BROWSER_AUTH,
+        historyMessages: [{ ts: "1770160500.000100", text: "hi" }],
+      });
+
+      await expect(
+        sendMessage({
+          ctx,
+          targetInput: "https://workspace.slack.com/archives/D12345678/p1770160500000100",
+          text: "new dashboard",
+          options: { replyBroadcast: true, attach: [first] },
+        }),
+      ).rejects.toThrow(/--reply-broadcast is not supported for DM targets/);
+
+      expect(calls.map((c) => c.method)).toEqual(["conversations.history"]);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    test("keeps the uploaded files when the share fails", async () => {
+      const calls: { method: string; params: Record<string, unknown> }[] = [];
+      const ctx = createContext(calls, {
+        auth: BROWSER_AUTH,
+        shareFile: () => {
+          throw new Error("Slack API call files.share timed out after 20000ms.");
+        },
+      });
+
+      await expect(
+        sendMessage({
+          ctx,
+          targetInput: "C12345678",
+          text: "new dashboard",
+          options: { threadTs, replyBroadcast: true, attach: [first] },
+        }),
+      ).rejects.toThrow(/files\.share timed out/);
+
+      expect(calls.some((c) => c.method === "files.share")).toBe(true);
+      expect(calls.some((c) => c.method === "files.delete")).toBe(false);
+    });
+
+    test("an auth-refresh retry shares the same files without uploading again", async () => {
+      const calls: { method: string; params: Record<string, unknown> }[] = [];
+      let shares = 0;
+      const ctx: CliContext = {
+        ...createContext(calls, {
+          auth: BROWSER_AUTH,
+          shareFile: () => {
+            shares += 1;
+            if (shares === 1) {
+              throw new Error("invalid_auth");
+            }
+            return { ok: true, file_msg_ts: "1770165109.628379" };
+          },
+        }),
+        withAutoRefresh: async ({ work }) => {
+          try {
+            return await work();
+          } catch {
+            return await work();
+          }
+        },
+      };
+
+      const result = await sendMessage({
+        ctx,
+        targetInput: "C12345678",
+        text: "new dashboard",
+        options: { threadTs, replyBroadcast: true, attach: [first, second] },
+      });
+
+      expect(result.ts).toBe("1770165109.628379");
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(calls.filter((c) => c.method === "files.completeUploadExternal")).toHaveLength(1);
+      expect(calls.filter((c) => c.method === "files.share").map((c) => c.params.files)).toEqual([
+        "F-before.png,F-after.png",
+        "F-before.png,F-after.png",
+      ]);
     });
   });
 
