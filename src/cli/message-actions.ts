@@ -7,8 +7,13 @@ import { normalizeSlackReactionName } from "../slack/emoji.ts";
 import { warnOnTruncatedSlackUrl } from "./message-url-warning.ts";
 import { textToRichTextBlocks } from "../slack/rich-text.ts";
 import { formatOutboundSlackText } from "../slack/format-outbound.ts";
-import type { SlackApiClient } from "../slack/client.ts";
-import { uploadLocalFilesToSlack } from "../slack/upload.ts";
+import type { SlackApiClient, SlackAuth } from "../slack/client.ts";
+import { draftTextToBlocks } from "../slack/drafts.ts";
+import {
+  shareFilesToThread,
+  uploadFilesForDraft,
+  uploadLocalFilesToSlack,
+} from "../slack/upload.ts";
 import { buildSlackMessageUrl } from "../slack/url.ts";
 import { normalizeAttachPaths } from "./options.ts";
 import { resolveSchedulePostAt } from "../slack/scheduled-messages.ts";
@@ -137,11 +142,22 @@ export async function sendMessage(input: {
     );
   }
   const formattedText = formatOutboundSlackText(input.text);
+  // files.share carries text only as blocks, so plain text needs them too.
+  const textToBlocks =
+    input.options.replyBroadcast && attachPaths.length > 0
+      ? draftTextToBlocks
+      : textToRichTextBlocks;
   const blocks = input.options.blocks
     ? loadBlocksFromPath(input.options.blocks)
-    : input.text
-      ? textToRichTextBlocks(input.text)
+    : input.text.trim()
+      ? textToBlocks(input.text)
       : null;
+
+  let uploadedFileIds: string[] | undefined;
+  const uploadFilesOnce = async (client: SlackApiClient): Promise<string[]> => {
+    uploadedFileIds ??= await uploadFilesForDraft({ client, filePaths: attachPaths });
+    return uploadedFileIds;
+  };
 
   if (target.kind === "url") {
     const { ref } = target;
@@ -149,11 +165,14 @@ export async function sendMessage(input: {
     return await input.ctx.withAutoRefresh({
       workspaceUrl: ref.workspace_url,
       work: async () => {
-        const { client, workspace_url } = await input.ctx.getClientForWorkspace(ref.workspace_url);
+        const { client, auth, workspace_url } = await input.ctx.getClientForWorkspace(
+          ref.workspace_url,
+        );
         const msg = await fetchMessage(client, { ref });
         const threadTs = msg.thread_ts ?? msg.ts;
         return await sendMessageToChannel({
           client,
+          auth,
           workspaceUrl: workspace_url ?? ref.workspace_url,
           channelId: ref.channel_id,
           text: formattedText,
@@ -161,6 +180,7 @@ export async function sendMessage(input: {
           threadTs,
           replyBroadcast: input.options.replyBroadcast,
           attachPaths,
+          uploadFilesOnce,
           postAt,
           unfurl: input.options.unfurl,
         });
@@ -176,15 +196,17 @@ export async function sendMessage(input: {
     return await input.ctx.withAutoRefresh({
       workspaceUrl,
       work: async () => {
-        const { client, workspace_url } = await input.ctx.getClientForWorkspace(workspaceUrl);
+        const { client, auth, workspace_url } = await input.ctx.getClientForWorkspace(workspaceUrl);
         const dmChannelId = await openDmChannel(client, target.userId);
         return await sendMessageToChannel({
           client,
+          auth,
           workspaceUrl: workspace_url ?? workspaceUrl,
           channelId: dmChannelId,
           text: formattedText,
           blocks,
           attachPaths,
+          uploadFilesOnce,
           postAt,
           unfurl: input.options.unfurl,
         });
@@ -203,10 +225,11 @@ export async function sendMessage(input: {
   return await input.ctx.withAutoRefresh({
     workspaceUrl,
     work: async () => {
-      const { client, workspace_url } = await input.ctx.getClientForWorkspace(workspaceUrl);
+      const { client, auth, workspace_url } = await input.ctx.getClientForWorkspace(workspaceUrl);
       const channelId = await resolveChannelId(client, String(target.channel));
       return await sendMessageToChannel({
         client,
+        auth,
         workspaceUrl: workspace_url ?? workspaceUrl,
         channelId,
         text: formattedText,
@@ -214,6 +237,7 @@ export async function sendMessage(input: {
         threadTs: input.options.threadTs ? String(input.options.threadTs) : undefined,
         replyBroadcast: input.options.replyBroadcast,
         attachPaths,
+        uploadFilesOnce,
         postAt,
         unfurl: input.options.unfurl,
       });
@@ -223,6 +247,7 @@ export async function sendMessage(input: {
 
 async function sendMessageToChannel(input: {
   client: SlackApiClient;
+  auth: SlackAuth;
   workspaceUrl?: string;
   channelId: string;
   text: string;
@@ -230,6 +255,7 @@ async function sendMessageToChannel(input: {
   threadTs?: string;
   replyBroadcast?: boolean;
   attachPaths: string[];
+  uploadFilesOnce: (client: SlackApiClient) => Promise<string[]>;
   postAt?: number;
   unfurl?: boolean;
 }): Promise<Record<string, unknown>> {
@@ -264,24 +290,36 @@ async function sendMessageToChannel(input: {
       ...(input.replyBroadcast && input.threadTs ? { reply_broadcast: true } : {}),
       ...buildUnfurlApiParams(input.unfurl),
     });
-    const ts = typeof resp.ts === "string" ? resp.ts : undefined;
-    const channelId = typeof resp.channel === "string" ? resp.channel : input.channelId;
-    const permalink =
-      input.workspaceUrl && ts
-        ? buildSlackMessageUrl({
-            workspace_url: input.workspaceUrl,
-            channel_id: channelId,
-            message_ts: ts,
-            thread_ts: input.threadTs,
-          })
-        : undefined;
-    return {
-      ok: true,
-      channel_id: channelId,
+    return postedMessageResult({
+      workspaceUrl: input.workspaceUrl,
+      channelId: typeof resp.channel === "string" ? resp.channel : input.channelId,
+      ts: typeof resp.ts === "string" ? resp.ts : undefined,
+      threadTs: input.threadTs,
+    });
+  }
+
+  if (input.replyBroadcast && input.threadTs) {
+    if (input.channelId.startsWith("D")) {
+      throw new Error("--reply-broadcast is not supported for DM targets");
+    }
+    if (input.auth.auth_type !== "browser") {
+      throw new Error(
+        "--reply-broadcast with --attach requires browser auth (xoxc/xoxd); Slack's public upload API has no broadcast option.",
+      );
+    }
+    const ts = await shareFilesToThread({
+      client: input.client,
+      channelId: input.channelId,
+      threadTs: input.threadTs,
+      fileIds: await input.uploadFilesOnce(input.client),
+      blocks: input.blocks,
+    });
+    return postedMessageResult({
+      workspaceUrl: input.workspaceUrl,
+      channelId: input.channelId,
       ts,
-      thread_ts: input.threadTs,
-      permalink,
-    };
+      threadTs: input.threadTs,
+    });
   }
 
   await uploadLocalFilesToSlack({
@@ -297,6 +335,29 @@ async function sendMessageToChannel(input: {
     ok: true,
     channel_id: input.channelId,
     thread_ts: input.threadTs,
+  };
+}
+
+function postedMessageResult(input: {
+  workspaceUrl?: string;
+  channelId: string;
+  ts?: string;
+  threadTs?: string;
+}): Record<string, unknown> {
+  return {
+    ok: true,
+    channel_id: input.channelId,
+    ts: input.ts,
+    thread_ts: input.threadTs,
+    permalink:
+      input.workspaceUrl && input.ts
+        ? buildSlackMessageUrl({
+            workspace_url: input.workspaceUrl,
+            channel_id: input.channelId,
+            message_ts: input.ts,
+            thread_ts: input.threadTs,
+          })
+        : undefined,
   };
 }
 

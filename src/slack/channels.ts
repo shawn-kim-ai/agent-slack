@@ -41,6 +41,10 @@ export function normalizeChannelInput(input: string): {
   return { kind: "name", value: trimmed };
 }
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export async function resolveChannelId(client: SlackApiClient, input: string): Promise<string> {
   const normalized = normalizeChannelInput(input);
   if (normalized.kind === "id") {
@@ -56,6 +60,7 @@ export async function resolveChannelId(client: SlackApiClient, input: string): P
   // workspace (200 at a time), which is O(channels) API calls — 3+ minutes in
   // large workspaces. search.messages with `in:#name` resolves it in one call
   // by returning a message whose metadata includes the channel ID.
+  let searchNote = "";
   try {
     const searchResp = await client.api("search.messages", {
       query: `in:#${name}`,
@@ -72,8 +77,9 @@ export async function resolveChannelId(client: SlackApiClient, input: string): P
         return channelId;
       }
     }
-  } catch {
+  } catch (error) {
     // search may fail (e.g. token lacks search:read scope) — fall through to pagination
+    searchNote = ` (search.messages failed: ${errorText(error)})`;
   }
 
   // An earlier run may have paid for the pagination below already.
@@ -83,14 +89,22 @@ export async function resolveChannelId(client: SlackApiClient, input: string): P
   }
 
   // Fallback: paginate conversations.list until we find a match
+  const notFound = `Could not resolve channel name: #${name}`;
   let cursor: string | undefined;
   for (let pages = 1; ; pages++) {
-    const resp = await client.api("conversations.list", {
-      exclude_archived: true,
-      limit: 200,
-      cursor,
-      types: "public_channel,private_channel",
-    });
+    let resp: Record<string, unknown>;
+    try {
+      resp = await client.api("conversations.list", {
+        exclude_archived: true,
+        limit: 200,
+        cursor,
+        types: "public_channel,private_channel",
+      });
+    } catch (error) {
+      throw new Error(`${notFound}${searchNote}; conversations.list failed: ${errorText(error)}`, {
+        cause: error,
+      });
+    }
     const chans = asArray(resp.channels).filter(isRecord);
     for (const c of chans) {
       if (getString(c.name) === name && getString(c.id)) {
@@ -114,7 +128,7 @@ export async function resolveChannelId(client: SlackApiClient, input: string): P
   if (known) {
     await rememberNames(client, { kind: "channels", changes: new Map([[name, null]]) });
   }
-  throw new Error(`Could not resolve channel name: #${name}`);
+  throw new Error(`${notFound}${searchNote}`);
 }
 
 /**
